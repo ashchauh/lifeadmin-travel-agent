@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>LifeAdmin: Executive Architecture, Google Cloud Enterprise Design & Multi-Agent Systems Guide</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            line-height: 1.6;
+            color: #202124;
+            max-width: 960px;
+            margin: 40px auto;
+            padding: 0 24px;
+            background-color: #ffffff;
+        }
+        h1 {
+            color: #1a73e8;
+            font-size: 28px;
+            font-weight: 700;
+            border-bottom: 2px solid #e8eaed;
+            padding-bottom: 12px;
+            margin-top: 20px;
+            letter-spacing: -0.5px;
+        }
+        h2 {
+            color: #202124;
+            font-size: 21px;
+            font-weight: 600;
+            margin-top: 36px;
+            border-bottom: 1px solid #e8eaed;
+            padding-bottom: 8px;
+        }
+        h3 {
+            color: #3c4043;
+            font-size: 16px;
+            font-weight: 600;
+            margin-top: 24px;
+        }
+        p, li {
+            font-size: 14.5px;
+            color: #3c4043;
+            line-height: 1.7;
+        }
+        ul, ol {
+            padding-left: 24px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 24px 0;
+            font-size: 13.5px;
+        }
+        th, td {
+            border: 1px solid #dadce0;
+            padding: 12px 14px;
+            text-align: left;
+            vertical-align: top;
+        }
+        th {
+            background-color: #f8f9fa;
+            color: #202124;
+            font-weight: 600;
+        }
+        tr:nth-child(even) {
+            background-color: #fcfdfe;
+        }
+        .meta-header {
+            background: linear-gradient(135deg, #f8f9fa 0%, #ffffff 100%);
+            padding: 20px 24px;
+            border: 1px solid #dadce0;
+            border-left: 6px solid #1a73e8;
+            border-radius: 8px;
+            margin-bottom: 36px;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+        }
+        .meta-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 12px;
+            font-size: 13px;
+            color: #5f6368;
+            margin-top: 8px;
+        }
+        .meta-item strong {
+            color: #202124;
+        }
+        .callout {
+            background-color: #e8f0fe;
+            border-left: 4px solid #1a73e8;
+            padding: 16px 20px;
+            margin: 24px 0;
+            border-radius: 0 8px 8px 0;
+        }
+        .callout.warning {
+            background-color: #fef7e0;
+            border-left: 4px solid #f9ab00;
+        }
+        .callout.success {
+            background-color: #e6f4ea;
+            border-left: 4px solid #137333;
+        }
+        .callout-title {
+            font-weight: 700;
+            color: #1a73e8;
+            margin-bottom: 6px;
+            font-size: 14px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .callout.warning .callout-title {
+            color: #b06000;
+        }
+        .callout.success .callout-title {
+            color: #137333;
+        }
+        code, pre {
+            font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, Courier, monospace;
+            background-color: #f1f3f4;
+            border-radius: 4px;
+        }
+        code {
+            padding: 2px 6px;
+            font-size: 13px;
+            color: #b31412;
+        }
+        pre {
+            padding: 16px;
+            overflow-x: auto;
+            font-size: 12.5px;
+            line-height: 1.5;
+            color: #202124;
+            border: 1px solid #dadce0;
+            border-radius: 8px;
+            background: #f8f9fa;
+        }
+        .badge {
+            display: inline-block;
+            padding: 3px 8px;
+            border-radius: 12px;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.3px;
+            text-transform: uppercase;
+        }
+        .badge-blue { background: #e8f0fe; color: #1a73e8; }
+        .badge-green { background: #e6f4ea; color: #137333; }
+        .badge-amber { background: #fef7e0; color: #b06000; }
+        .badge-purple { background: #f3e8fd; color: #8430ce; }
+        .flow-diagram {
+            background: #ffffff;
+            border: 1px solid #dadce0;
+            border-radius: 8px;
+            padding: 20px;
+            margin: 20px 0;
+            font-family: monospace;
+            white-space: pre;
+            overflow-x: auto;
+            font-size: 12px;
+            color: #1a73e8;
+            background-color: #fafbfc;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="meta-header">
+        <h1 style="margin: 0 0 10px 0; font-size: 24px; border: none; padding: 0;">LifeAdmin: Executive Architecture & Multi-Agent Systems Guide</h1>
+        <div class="meta-grid">
+            <div class="meta-item"><strong>Target Platform:</strong> Google Cloud (Serverless)</div>
+            <div class="meta-item"><strong>Target Project:</strong> YOUR_GCP_PROJECT_ID</div>
+            <div class="meta-item"><strong>Region:</strong> us-central1 (NAM5 Firestore)</div>
+            <div class="meta-item"><strong>Framework:</strong> Google ADK 2.x + Vertex AI</div>
+            <div class="meta-item"><strong>Persona Level:</strong> Practice CE (Level 300/400)</div>
+            <div class="meta-item"><strong>Production Status:</strong> <span class="badge badge-green">Fully Verified & Active</span></div>
+        </div>
+    </div>
+
+    <h2>1. Executive Summary</h2>
+    <p>
+        <strong>LifeAdmin</strong> is an enterprise-grade, multi-agent personal assistant backend designed to autonomously execute high-friction real-world errands—including healthcare appointment scheduling, bill and utility resolution, vendor price negotiation, travel bookings, and government paperwork.
+    </p>
+    <p>
+        Unlike open-ended conversational chatbots that only synthesize information, LifeAdmin is built upon a <strong>stateful execution harness</strong> that interacts with the physical and commercial world through APIs, webhooks, and browser automation. Crucially, the solution enforces a <strong>deterministic safety boundary</strong> powered by Google Agent Development Kit (ADK) 2.x: actions that spend money, communicate in the user's name, or touch credentials unconditionally pause execution and require explicit human-in-the-loop (HITL) approval before continuing.
+    </p>
+
+    <div class="callout success">
+        <div class="callout-title">Core Value Proposition</div>
+        <p style="margin: 0;">
+            <strong>One Brain, Multiple Channels:</strong> The entire multi-agent hierarchy communicates through a unified, channel-agnostic messaging envelope (<code>Inbound &rarr; Outbound</code>). Users can interact via WhatsApp, iMessage, Email, or Web/Mobile apps while the underlying coordinator, specialist sub-agents, memory layer, and browser automation workers operate identically across every channel.
+        </p>
+    </div>
+
+    <h2>2. High-Level Enterprise Topology (Google Cloud)</h2>
+    <p>
+        The production architecture follows Google Cloud Well-Architected Framework (WAF) standards, segregating stateless orchestrator workloads from resource-intensive browser worker processes:
+    </p>
+
+    <div class="flow-diagram">
+                                      CLIENTS & CHANNELS
+                 ┌───────────────────────────────────────────────────────────┐
+                 │ WhatsApp (Twilio) │ iMessage (SendBlue) │ SendGrid Email │ Web / Mobile App │
+                 └─────────┬───────────────────┬───────────────────┬───────────────┬───────────┘
+                           │                   │                   │               │
+                           ▼                   ▼                   ▼               ▼
+                 ┌─────────────────────────────────────────────────────────────────────────────┐
+                 │                Cloud Run Core API Service (lifeadmin-core)                  │
+                 │                     Google ADK 2.x + FastAPI Runtime                        │
+                 │               - Webhook Normalization & Signature Ingress                   │
+                 │               - Channel-Agnostic Core Pipeline (core.py)                   │
+                 │               - Three-Tier Gated Tool Approval Engine (approvals.py)        │
+                 └─────────┬───────────────────┬───────────────────┬───────────────┬───────────┘
+                           │                   │                   │               │
+            OIDC Invocations│      State & Index│         Context   │       Secret  │  Cron Tick
+                           ▼                   ▼                   ▼               ▼           ▼
+        ┌──────────────────────┐  ┌─────────────────┐  ┌───────────────┐ ┌───────────┐ ┌────────────┐
+        │ Cloud Run Worker     │  │ Cloud Firestore │  │ Vertex AI     │ │ Secret    │ │ Cloud      │
+        │ (lifeadmin-browser-  │  │ (Native / nam5) │  │ Gemini Models │ │ Manager   │ │ Scheduler  │
+        │  worker)             │  ├─────────────────┤  ├───────────────┤ ├───────────┤ ├────────────┤
+        │                      │  │ - users         │  │ - Coordinator │ │ - api-keys│ │ - Periodic │
+        │ Playwright Headless  │  │ - tasks         │  │ - Specialists │ │ - tokens  │ │   holds &  │
+        │ Chromium Container   │  │ - approvals     │  │ - Computer-   │ │ - oauth-  │ │   watches  │
+        │ (2 vCPU / 4GiB RAM)  │  │ - memories      │  │   Use Model   │ │   secrets │ │   (every   │
+        │                      │  │ - receipts      │  │               │ │           │ │    5 min)  │
+        └──────────┬───────────┘  └─────────────────┘  └───────────────┘ └───────────┘ └────────────┘
+                   │
+                   ▼
+        ┌──────────────────────┐
+        │ Cloud Storage (GCS)  │
+        │ Persistent Per-User  │
+        │ Browser Profiles     │
+        └──────────────────────┘
+    </div>
+
+    <h2>3. Cloud Infrastructure & GCP Products Used</h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Product / Service</th>
+                <th>Configuration & Sizing</th>
+                <th>Role in Architecture</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td><strong>Cloud Run (Core)</strong><br><code>lifeadmin-core</code></td>
+                <td>Autoscaling (1–10 instances), concurrency: 20, <code>--no-cpu-throttling</code>, 300s timeout.</td>
+                <td>Hosts the primary FastAPI application and the Google ADK 2.x Multi-Agent engine. Evaluates context, manages memory, and handles inbound webhook normalization.</td>
+            </tr>
+            <tr>
+                <td><strong>Cloud Run (Worker)</strong><br><code>lifeadmin-browser-worker</code></td>
+                <td>2 vCPU, 4 GiB memory, Playwright + Chromium runtime, <code>PROFILE_DIR=/mnt/profiles</code>.</td>
+                <td>Executes headless browser automation for websites lacking public APIs (e.g., utility portals, state DMVs, local service forms). Isolated from the core orchestrator.</td>
+            </tr>
+            <tr>
+                <td><strong>Vertex AI Model Garden</strong><br>Gemini 2.5 Flash / Pro</td>
+                <td><code>GOOGLE_GENAI_USE_VERTEXAI=TRUE</code>, Region: <code>us-central1</code>.</td>
+                <td>Powers LLM agent reasoning, multi-specialist routing, attachment document OCR (superbills, receipts, invoices), and Gemini Computer-Use coordinate generation.</td>
+            </tr>
+            <tr>
+                <td><strong>Cloud Firestore</strong><br>Native Mode (<code>nam5</code>)</td>
+                <td>Multi-region native document store with composite indexing.</td>
+                <td>Persists users, task queues (holds and standing watches), pending/resolved approvals, financial receipts, standing rules, and cross-session memories.</td>
+            </tr>
+            <tr>
+                <td><strong>Cloud Storage (GCS)</strong><br>Standard Storage</td>
+                <td>Bucket: <code>gs://${PROJECT}-lifeadmin-profiles</code></td>
+                <td>Maintains persistent Chromium user profile directories so user logins, cookies, and local sessions survive container scale-to-zero recycles.</td>
+            </tr>
+            <tr>
+                <td><strong>Secret Manager</strong><br>Centralized KMS Secrets</td>
+                <td>Secrets: <code>internal-key</code>, <code>places-key</code>, <code>twilio-token</code>, <code>duffel-token</code>.</td>
+                <td>Securely delivers API keys and webhook HMAC secrets into Cloud Run containers at runtime as environment variables, eliminating plaintext credentials.</td>
+            </tr>
+            <tr>
+                <td><strong>Cloud Scheduler</strong><br>HTTP Job (<code>*/5 * * * *</code>)</td>
+                <td>Target: <code>/scheduler/tick</code> with OIDC Service Account token.</td>
+                <td>Pings the core orchestrator every 5 minutes to wake standing watches, check flight price drops, monitor ticket releases, and resume delayed holds.</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h2>4. The Agentic Multi-Agent System (Google ADK 2.x)</h2>
+    <p>
+        The intelligent layer is organized hierarchically using Google Agent Development Kit 2.x. It avoids monolihtic prompts by decomposing complex requests into distinct, domain-specialized agents:
+    </p>
+
+    <h3>4.1 The Coordinator (Root Agent)</h3>
+    <p>
+        The <code>coordinator</code> (defined in <code>app/agents/root.py</code>) serves as the primary ingress controller. Before processing any user request, its <code>before_agent_callback</code> queries Firestore to assemble a consolidated <strong>Context Bundle</strong>:
+    </p>
+    <ul>
+        <li><strong>Profile & Household:</strong> User name, home address, family members, insurance provider, policy number.</li>
+        <li><strong>Spatiotemporal Anchor:</strong> Local timezone, exact local timestamp, and real-time local weather.</li>
+        <li><strong>Standing Rules & Active Tasks:</strong> Pre-authorized spending caps, active ticket watches, pending holds.</li>
+        <li><strong>User Memories:</strong> Up to 30 extracted preferences (e.g., "prefers window seats", "allergic to penicillin").</li>
+    </ul>
+    <p>
+        The coordinator evaluates the request against this context and transfers control to the appropriate specialist via ADK 2's native <code>sub_agents</code> transfer protocol.
+    </p>
+
+    <h3>4.2 The 10 Specialist Sub-Agents</h3>
+    <table>
+        <thead>
+            <tr>
+                <th>Specialist Agent</th>
+                <th>Primary Responsibilities</th>
+                <th>Specialist Tools Used</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td><strong>health</strong></td>
+                <td>Doctor, dental, and clinic discovery; in-network verification; intake form submission; insurance superbill filing from photos.</td>
+                <td><code>places.search_nearby</code>, <code>places.geocode</code>, <code>browser.read_page</code>, <code>messaging.place_call</code></td>
+            </tr>
+            <tr>
+                <td><strong>money</strong></td>
+                <td>Scans invoice/bill photos; audits unpaid toll notices; detects zombie subscriptions; generates single-use virtual cards for payments.</td>
+                <td><code>payments.virtual_card</code>, <code>browser.read_page</code>, <code>browser.fill_form</code>, <code>gw.search_email</code></td>
+            </tr>
+            <tr>
+                <td><strong>vendors</strong></td>
+                <td>Outreaches to plumbers, mechanics, contractors; initiates WhatsApp negotiations as the user; compares quotes in plain text.</td>
+                <td><code>messaging.send_whatsapp</code>, <code>tasks.create_watch</code>, <code>places.travel_time</code></td>
+            </tr>
+            <tr>
+                <td><strong>travel</strong></td>
+                <td>Multi-airport flight search; hotel bookings; airline voucher redemption from Gmail; automated check-in watches.</td>
+                <td><code>travel.flight_search</code>, <code>travel.hotel_search</code>, <code>gw.search_email</code>, <code>gw.create_calendar_event</code></td>
+            </tr>
+            <tr>
+                <td><strong>food</strong></td>
+                <td>Cart building on delivery platforms; delivery timing calculated from travel time and calendar schedule.</td>
+                <td><code>places.travel_time</code>, <code>gw.list_calendar</code>, <code>browser.read_page</code></td>
+            </tr>
+            <tr>
+                <td><strong>cancellations</strong></td>
+                <td>Discovers auto-renewal contract deadlines in emails; navigates subscription cancellation portals; tracks refund receipts.</td>
+                <td><code>gw.search_email</code>, <code>browser.read_page</code>, <code>browser.fill_form</code>, <code>tasks.create_watch</code></td>
+            </tr>
+            <tr>
+                <td><strong>inbox</strong></td>
+                <td>Generates morning email digests; flags scheduling clashes; drafts replies in the user's authentic tone; ignores unknown senders.</td>
+                <td><code>gw.search_email</code>, <code>gw.read_email</code>, <code>gw.list_calendar</code>, <code>gw.send_email</code></td>
+            </tr>
+            <tr>
+                <td><strong>paperwork</strong></td>
+                <td>Decodes DMV letters, parking tickets, and government PDFs; autofills web intake forms from user profile; prepares filing packets.</td>
+                <td><code>browser.fill_form</code>, <code>memory.save_profile</code>, <code>makers.generate_document</code></td>
+            </tr>
+            <tr>
+                <td><strong>watches</strong></td>
+                <td>Autonomous cron monitors; polls sold-out concert tickets, DMV appointment slots, or flight fare drops every 5 minutes.</td>
+                <td><code>tasks.create_watch</code>, <code>tasks.bump_task</code>, <code>tasks.close_task</code></td>
+            </tr>
+            <tr>
+                <td><strong>makers</strong></td>
+                <td>Generates formal dispute letters, insurance appeal packets, and structured itineraries without external API side-effects.</td>
+                <td><code>memory_tools.what_do_you_know</code>, <code>memory_tools.remember</code></td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h3>4.3 Computer-Use Specialist: <code>webnav</code></h3>
+    <p>
+        For arbitrary long-tail websites with no public API and unpredictable DOM hierarchies (such as regional train booking systems, county court portals, or insurance claim portals), LifeAdmin equips a specialized visual agent: <code>webnav_agent</code> (<code>app/agents/webnav.py</code>).
+    </p>
+    <p>
+        Powered by Gemini Computer Use (<code>gemini-2.5-computer-use-preview-10-2025</code>), the model receives a high-resolution screenshot rendered by Playwright, identifies UI elements visually, and emits precise (x, y) click coordinates and keystrokes.
+    </p>
+
+    <h2>5. The Three-Tier Tool Safety Gate (Human-in-the-Loop)</h2>
+    <p>
+        The most critical architectural safeguard in LifeAdmin is the <strong>Three-Tier Tool Gate</strong> implemented in <code>app/harness/approvals.py</code> using ADK 2 native confirmation mechanisms:
+    </p>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Gate Level</th>
+                <th>Tools Covered</th>
+                <th>Execution Behavior</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td><span class="badge badge-green">FREE</span></td>
+                <td><code>weather</code>, <code>places</code>, <code>browser_read</code>, <code>search_email</code>, <code>what_do_you_know</code></td>
+                <td>Executes immediately without human interruption. Research, reading, comparing, and drafting are completely free.</td>
+            </tr>
+            <tr>
+                <td><span class="badge badge-amber">STANDING</span></td>
+                <td>Pre-approved actions capped at a specific dollar threshold (e.g. "auto-approve dry cleaning under ").</td>
+                <td>Matches <code>action_label</code> and <code>max_amount</code> against Firestore <code>standing_rules</code>. Executes automatically only if under the threshold.</td>
+            </tr>
+            <tr>
+                <td><span class="badge badge-purple">EVERY_TIME</span></td>
+                <td><code>send_email</code>, <code>send_whatsapp</code>, <code>place_call</code>, <code>pay_on_site</code>, <code>book_flight</code>, <code>fill_form</code></td>
+                <td><strong>Strict Pause:</strong> ADK raises a confirmation event. The engine creates an approval ticket in Firestore, formats the exact recipient/dollar total, and sends it to the user. The tool pauses until the user replies <code>YES</code>.</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <div class="callout">
+        <div class="callout-title">Resuming Paused Tool Executions</div>
+        <p style="margin: 0;">
+            The LLM can never approve its own gated tool. When a user replies <code>YES</code> on WhatsApp or Web chat, <code>core.py</code> verifies the pending approval ticket in Firestore, matches the <code>approval_id</code>, and injects a signed <code>FunctionResponse(confirmed=True)</code> directly into the ADK session. The tool resumes execution without re-prompting or hallucinations.
+        </p>
+    </div>
+
+    <h2>6. Omni-Channel Integration & How to Use</h2>
+
+    <h3>6.1 Testing via Terminal CLI</h3>
+    <pre><code># 1. Activate virtual environment
+source .venv/bin/activate
+
+# 2. Run Automated Verification Suite
+python scripts/e2e_verify.py
+
+# 3. Launch Interactive Live Chat Session
+python scripts/chat.py</code></pre>
+
+    <h3>6.2 Direct REST API Usage (Web & Mobile Apps)</h3>
+    <pre><code># Generate authorized Google Cloud OIDC identity token
+TOKEN=$(gcloud auth print-identity-token)
+INTERNAL_KEY="your-internal-api-key"
+CORE_URL="https://<your-cloud-run-core-url>"
+
+# Execute a conversational turn
+curl -X POST "$CORE_URL/api/message" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "X-User-Id: u_demo" \
+  -H "X-Api-Key: $INTERNAL_KEY" \
+  -d '{"text": "Find me flights from Boston to New York tomorrow afternoon under $250."}'</code></pre>
+
+    <h3>6.3 WhatsApp & Messaging Channel Activation</h3>
+    <ul>
+        <li><strong>Twilio WhatsApp:</strong> Set the Incoming Message Webhook in Twilio Console to: <code>https://&lt;your-cloud-run-core-url&gt;/webhook/whatsapp</code>.</li>
+        <li><strong>iMessage (SendBlue/BlueBubbles):</strong> Point the webhook to: <code>https://&lt;your-cloud-run-core-url&gt;/webhook/imessage</code> with <code>IMESSAGE_WEBHOOK_SECRET</code>.</li>
+        <li><strong>SendGrid Email:</strong> Configure Inbound Parse hostname pointing to: <code>https://&lt;your-cloud-run-core-url&gt;/webhook/email</code>.</li>
+    </ul>
+
+    <h2>7. Operational Governance & Security Best Practices</h2>
+    <ul>
+        <li><strong>Domain Restricted Sharing:</strong> Public unauthenticated access (<code>allUsers</code>) is blocked at the Google Cloud organization level. All Cloud Run traffic requires authorized Google IAM identity tokens.</li>
+        <li><strong>Zero Data Residue (GDPR Compliance):</strong> Sending <code>DELETE</code> at any time purges all user profile data, vector memories, active tasks, and approval history from Cloud Firestore, logging a cryptographic receipt in the <code>deletions</code> log.</li>
+        <li><strong>Kill Switch:</strong> Operators can trigger a global circuit breaker in Firestore (<code>config.kill_switch = true</code>) which immediately aborts all autonomous tool calls across all running instances without taking down the HTTP API.</li>
+        <li><strong>Virtual Card Masking:</strong> Payments on third-party portals never expose user credit cards; the <code>money</code> specialist provisions disposable single-use virtual cards capped to the approved total.</li>
+    </ul>
+
+</body>
+</html>
