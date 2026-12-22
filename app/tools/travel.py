@@ -1,8 +1,12 @@
+import hashlib
 import logging
 import math
 import os
+import re
 import uuid
 from datetime import datetime, timedelta
+from typing import Any
+
 import httpx
 from google.adk.tools import ToolContext
 
@@ -12,7 +16,31 @@ from app.tools import duffel, payments
 logger = logging.getLogger(__name__)
 
 BASE = "https://api.duffel.com"
-DUFFEL_TOKEN = os.environ.get("DUFFEL_TOKEN", "").strip()
+_LEGACY_SIM_OFFER_RE = re.compile(r"^off_[a-z]{2}_")
+
+
+def is_sim_offer(offer_id: str) -> bool:
+    """Return True for simulated flight offers (current off_sim_ and legacy off_<xx>_ formats)."""
+    if not isinstance(offer_id, str):
+        return False
+    raw = offer_id.strip().lower()
+    return raw.startswith("off_sim_") or bool(_LEGACY_SIM_OFFER_RE.match(raw))
+
+
+def is_booking_simulation_allowed() -> bool:
+    """Allow simulated bookings only when opted in with no Stripe key and no non-test Duffel token."""
+    return os.environ.get("ALLOW_SIMULATED_BOOKINGS", "").strip() == "true" and payments.has_only_safe_sim_keys()
+
+
+def _booking_idempotency_key(prefix: str, uid: str, tool_context: ToolContext) -> str:
+    fcid = getattr(tool_context, "function_call_id", None)
+    cleaned = fcid.strip() if isinstance(fcid, str) else ""
+    suffix = cleaned or uuid.uuid4().hex
+    key = f"{prefix}-{uid}-{suffix}"
+    if len(key) > 255:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return f"{prefix}-{digest}"
+    return key
 
 
 def _resolve_date(date_input: str) -> str:
@@ -25,10 +53,11 @@ def _resolve_date(date_input: str) -> str:
 
 
 def _get_headers() -> dict | None:
-    if not DUFFEL_TOKEN:
+    token = duffel.get_duffel_token()
+    if not token:
         return None
     return {
-        "Authorization": f"Bearer {DUFFEL_TOKEN}",
+        "Authorization": f"Bearer {token}",
         "Duffel-Version": "v2",
         "Content-Type": "application/json"
     }
@@ -187,8 +216,8 @@ def search_flights(origin: str, destination: str, depart_date: str = "", return_
         )
 
     # Dynamic geodesic flight route generator
-    orig_info = AIRPORT_DB.get(orig, {"city": orig, "name": f"{orig} Airport", "lat": 40.0, "lon": -74.0, "tz": -5, "hubs": ["American Airlines", "Delta", "United"]})
-    dest_info = AIRPORT_DB.get(dest, {"city": dest, "name": f"{dest} Airport", "lat": 41.0, "lon": -87.0, "tz": -6, "hubs": ["United", "American Airlines", "Delta"]})
+    orig_info: dict[str, Any] = AIRPORT_DB.get(orig, {"city": orig, "name": f"{orig} Airport", "lat": 40.0, "lon": -74.0, "tz": -5, "hubs": ["American Airlines", "Delta", "United"]})
+    dest_info: dict[str, Any] = AIRPORT_DB.get(dest, {"city": dest, "name": f"{dest} Airport", "lat": 41.0, "lon": -87.0, "tz": -6, "hubs": ["United", "American Airlines", "Delta"]})
 
     dist_miles = _haversine_miles(orig_info["lat"], orig_info["lon"], dest_info["lat"], dest_info["lon"])
     duration_mins = int(round(35 + (dist_miles / 500.0) * 60))
@@ -201,7 +230,7 @@ def search_flights(origin: str, destination: str, depart_date: str = "", return_
             combined_hubs.append(fb)
 
     base_fare = max(135.0, 55.0 + (dist_miles * 0.075))
-    slots = [
+    slots: list[dict[str, Any]] = [
         {"dep": "07:05", "price_mult": 0.92, "carrier_idx": 0},
         {"dep": "09:15", "price_mult": 1.02, "carrier_idx": 1},
         {"dep": "13:40", "price_mult": 0.95, "carrier_idx": 2},
@@ -248,7 +277,7 @@ def search_flights(origin: str, destination: str, depart_date: str = "", return_
 
 
         carrier_code = airline[:2].lower()
-        offer_id = f"off_{carrier_code}_{orig.lower()}_{dest.lower()}_{i}"
+        offer_id = f"off_sim_{carrier_code}_{orig.lower()}_{dest.lower()}_{i}"
         leg_str = f"{orig}->{dest} {date_str} {dep_hhmm} to {arr_str} ({dur_str}), 0 stop(s)"
 
         offers.append({
@@ -274,59 +303,133 @@ def book_flight(offer_id: str, total: str, currency: str, summary: str, tool_con
         summary: one line, e.g. "JetBlue BOS-JFK Fri 10/10 5:30pm".
     """
     uid = tool_context.state["user_id"]
-    p = tool_context.state.get("profile", {})
+    clean_offer_id = offer_id.strip() if isinstance(offer_id, str) else ""
+    if not clean_offer_id:
+        return {"status": "error", "error": "offer_id is required.", "offer_id": clean_offer_id}
+    if currency is None or currency == "":
+        curr = "USD"
+    elif isinstance(currency, str):
+        curr = currency.strip().upper()
+    else:
+        curr = currency
+
+    if is_sim_offer(clean_offer_id) or not duffel.is_duffel_configured():
+        if not is_booking_simulation_allowed():
+            return {
+                "status": "error",
+                "error": "Simulated flight bookings are disabled and live Duffel booking is unavailable for this offer.",
+                "offer_id": clean_offer_id,
+            }
+        pnr = f"K{uuid.uuid4().hex[:5].upper()}"
+        order_id = f"ORD-{uuid.uuid4().hex[:6].upper()}"
+        rec: dict[str, Any] = {
+            "summary": summary,
+            "quoted_total": total,
+            "currency": curr,
+            "order_id": order_id,
+            "pnr": pnr,
+            "payment_intent": None,
+            "status": "confirmed",
+            "simulation_mode": True,
+            "disclaimer": "SIMULATION DEMO: Real credit card was NOT charged and PNR is a synthetic demo reference.",
+        }
+        state.write_receipt(uid, "flight", rec)
+        return rec
+
+    stripe_key = os.environ.get("STRIPE_SECRET_KEY", "").strip()
+    if stripe_key:
+        stripe_is_test = stripe_key.startswith(("sk_test_", "rk_test_"))
+        if stripe_is_test != duffel.is_duffel_test_mode():
+            return {
+                "status": "error",
+                "error": "Refusing mismatched Stripe and Duffel test/live credentials.",
+                "offer_id": clean_offer_id,
+            }
+
+    p = dict(tool_context.state.get("profile") or {})
     need = [k for k in ("given_name", "family_name") if not p.get(k)]
     if need:
         # Provide helpful default if user hasn't finished full enrollment yet
-        p["given_name"] = p.get("name", "Alex").split()[0]
-        p["family_name"] = p.get("name", "Alex Chen").split()[-1]
+        name_parts = str(p.get("name") or "").split()
+        p["given_name"] = p.get("given_name") or (name_parts[0] if name_parts else "Alex")
+        p["family_name"] = p.get("family_name") or (name_parts[-1] if len(name_parts) > 1 else "Chen")
 
-    pi = payments.charge_saved_card(uid, float(total or 0), currency or "USD", f"flight-{offer_id}", summary)
+    idem_key = _booking_idempotency_key("flight", uid, tool_context)
+    pi = payments.charge_saved_card(uid, total or "0", curr, idem_key, summary)
 
-    # If Duffel is configured and this is an external Duffel offer ID, execute live GDS booking
-    is_sim_offer = offer_id.startswith(
-        ("off_sim_", "off_al_", "off_am_", "off_aa_", "off_ua_", "off_dl_", "off_jb_", "off_sw_", "off_ba_", "off_lh_", "off_af_")
-    )
-    if duffel.is_duffel_configured() and not is_sim_offer:
+    try:
         duffel_order = duffel.create_order(
-            offer_id=offer_id,
+            offer_id=clean_offer_id,
             passenger_info=p,
             total_amount=total,
-            currency=currency or "USD",
+            currency=curr,
         )
-        if duffel_order.get("status") == "confirmed":
-            rec = {
-                "summary": summary,
-                "amount": total,
-                "currency": currency or "USD",
-                "order_id": duffel_order.get("order_id"),
-                "pnr": duffel_order.get("pnr"),
-                "payment_intent": pi,
-                "documents": duffel_order.get("documents", []),
-                "status": "confirmed",
-                "live_gds": True,
-                "test_mode": duffel.is_duffel_test_mode(),
-                "source": "duffel_live",
-            }
-            state.write_receipt(uid, "flight", rec)
-            return rec
-        else:
-            logger.warning("Duffel booking failed (%s). Falling back to simulation mode.", duffel_order.get("error"))
+    except Exception as exc:
+        logger.exception(
+            "Duffel create_order raised unexpectedly after Stripe charge %s for user %s offer %s",
+            pi,
+            uid,
+            clean_offer_id,
+        )
+        duffel_order = {
+            "error": f"Duffel order raised unexpectedly: {exc}",
+            "retryable_ambiguous": True,
+        }
+    if not isinstance(duffel_order, dict):
+        duffel_order = {"error": "Duffel order returned unexpected non-dict response.", "retryable_ambiguous": True}
+    if duffel_order.get("status") == "confirmed":
+        rec = {
+            "summary": summary,
+            "amount": total,
+            "currency": curr,
+            "order_id": duffel_order.get("order_id"),
+            "pnr": duffel_order.get("pnr"),
+            "payment_intent": pi,
+            "documents": duffel_order.get("documents", []),
+            "status": "confirmed",
+            "live_gds": True,
+            "test_mode": duffel.is_duffel_test_mode(),
+            "source": "duffel_live",
+        }
+        state.write_receipt(uid, "flight", rec)
+        return rec
 
-    pnr = f"K{uuid.uuid4().hex[:5].upper()}"
-    order_id = f"ORD-{uuid.uuid4().hex[:6].upper()}"
+    if duffel_order.get("retryable_ambiguous") is True:
+        logger.error(
+            "Duffel order ambiguous after Stripe charge %s for user %s offer %s; skipping auto-refund",
+            pi,
+            uid,
+            clean_offer_id,
+        )
+        rec = {
+            "summary": summary,
+            "amount": total,
+            "currency": curr,
+            "offer_id": clean_offer_id,
+            "payment_intent": pi,
+            "status": "pending_reconciliation",
+            "retryable_ambiguous": True,
+            "error": duffel_order.get("error", "Duffel order timed out with ambiguous status."),
+        }
+        state.write_receipt(uid, "flight", rec)
+        return rec
 
+    err_msg = str(duffel_order.get("error", "Duffel booking failed"))
+    refund_res = payments.refund(pi, f"duffel booking failed: {err_msg[:200]}")
+    refunded = bool(refund_res.get("refunded"))
     rec = {
         "summary": summary,
-        "amount": total,
-        "currency": currency or "USD",
-        "order_id": order_id,
-        "pnr": pnr,
+        "currency": curr,
+        "offer_id": clean_offer_id,
         "payment_intent": pi,
-        "status": "confirmed",
-        "simulation_mode": True,
-        "disclaimer": "SIMULATION DEMO: Real credit card was NOT charged and PNR is a synthetic demo reference. Set DUFFEL_TOKEN in environment to issue live tickets.",
+        "status": "failed",
+        "refunded": refunded,
+        "refund_id": refund_res.get("refund_id"),
+        "error": err_msg,
     }
+    if not refunded:
+        rec["amount"] = total
+        rec["refund_error"] = refund_res.get("error")
     state.write_receipt(uid, "flight", rec)
     return rec
 
@@ -431,17 +534,25 @@ def book_ground_travel(option_id: str, operator: str, total: str, currency: str,
         summary: one line description.
     """
     uid = tool_context.state["user_id"]
-    pi = payments.charge_saved_card(uid, float(total or 0), currency or "USD", f"ground-{option_id}", summary)
+    if not is_booking_simulation_allowed():
+        return {
+            "status": "unsupported",
+            "error": "Live ground travel booking is not implemented yet.",
+            "option_id": option_id,
+            "operator": operator,
+        }
 
     ref = f"GT-{uuid.uuid4().hex[:6].upper()}"
     rec = {
         "summary": summary,
         "operator": operator,
-        "amount": total,
+        "quoted_total": total,
         "currency": currency or "USD",
         "booking_reference": ref,
-        "payment_intent": pi,
-        "status": "confirmed"
+        "payment_intent": None,
+        "status": "confirmed",
+        "simulation_mode": True,
+        "disclaimer": "SIMULATION DEMO: Real credit card was NOT charged and reference is synthetic.",
     }
     state.write_receipt(uid, "ground_travel", rec)
     return rec
@@ -466,7 +577,7 @@ def search_hotels(city: str, check_in: str = "", check_out: str = "", guests: in
     else:
         c_out = _resolve_date(check_out)
 
-    if DUFFEL_TOKEN:
+    if duffel.get_duffel_token():
         try:
             res = _post("/stays/search", {"location": {"radius": 10, "query": city}, "check_in_date": c_in,
                                           "check_out_date": c_out, "rooms": 1, "guests": [{"type": "adult"}] * guests})
@@ -487,7 +598,7 @@ def search_hotels(city: str, check_in: str = "", check_out: str = "", guests: in
 
 def get_hotel_rates(search_result_id: str) -> dict:
     """Bookable rates for one hotel. Free."""
-    if DUFFEL_TOKEN:
+    if duffel.get_duffel_token():
         try:
             res = _post(f"/stays/search_results/{search_result_id}/actions/fetch_all_rates", {})
             return {"rates": [{"rate_id": rt["id"], "room": room["name"], "board": rt.get("board_type"),
@@ -514,8 +625,24 @@ def book_hotel(rate_id: str, total: str, currency: str, summary: str, tool_conte
         summary: one line.
     """
     uid = tool_context.state["user_id"]
-    pi = payments.charge_saved_card(uid, float(total or 0), currency or "USD", f"stay-{rate_id}", summary)
+    if not is_booking_simulation_allowed():
+        return {
+            "status": "unsupported",
+            "error": "Live hotel booking is not implemented yet.",
+            "rate_id": rate_id,
+        }
+
     ref = f"HTL-{uuid.uuid4().hex[:6].upper()}"
-    rec = {"summary": summary, "amount": total, "currency": currency or "USD", "booking_id": f"BKG-{rate_id}", "reference": ref, "status": "confirmed"}
+    rec = {
+        "summary": summary,
+        "quoted_total": total,
+        "currency": currency or "USD",
+        "booking_id": f"BKG-{rate_id}",
+        "reference": ref,
+        "payment_intent": None,
+        "status": "confirmed",
+        "simulation_mode": True,
+        "disclaimer": "SIMULATION DEMO: Real credit card was NOT charged and reference is synthetic.",
+    }
     state.write_receipt(uid, "hotel", rec)
     return rec

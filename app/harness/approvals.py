@@ -9,7 +9,15 @@ EVERY_TIME  money, sending as the user, credentials     -> gated(kind) returns T
 The model can never grant an approval. The only thing that flips a paused tool to "confirmed" is a
 FunctionResponse the gateway builds after a human reply.
 """
+import functools
+import inspect
 import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Callable
 
 from google.adk.tools import FunctionTool, ToolContext
@@ -20,6 +28,60 @@ MONEY_KINDS = {"pay", "book", "buy", "subscribe"}
 SEND_KINDS = {"send_as_user", "call_as_user"}
 CREDENTIAL_KINDS = {"login", "credential"}
 GATED = MONEY_KINDS | SEND_KINDS | CREDENTIAL_KINDS
+
+GATED_TOOL_ACTIONS: MappingProxyType[str, str] = MappingProxyType({
+    "send_email": "send_as_user",
+    "send_whatsapp": "send_as_user",
+    "place_call": "call_as_user",
+    "create_calendar_event": "send_as_user",
+    "fill_form": "send_as_user",
+    "pay_on_site": "pay",
+    "cancel_in_portal": "send_as_user",
+    "book_flight": "book",
+    "book_ground_travel": "book",
+    "book_hotel": "book",
+})
+
+
+@dataclass
+class TurnTracker:
+    """Mutable thread-safe flags shared across ADK copied contexts and child tasks for one turn."""
+
+    started: threading.Event = field(default_factory=threading.Event)
+    failed: threading.Event = field(default_factory=threading.Event)
+    blocked: threading.Event = field(default_factory=threading.Event)
+    declining: threading.Event = field(default_factory=threading.Event)
+    turn_completed: threading.Event = field(default_factory=threading.Event)
+
+
+_turn_tracker: ContextVar[TurnTracker | None] = ContextVar("_turn_tracker", default=None)
+
+
+def start_turn_tracker() -> TurnTracker:
+    tracker = TurnTracker()
+    _turn_tracker.set(tracker)
+    return tracker
+
+
+@contextmanager
+def turn_tracker_scope() -> Iterator[TurnTracker]:
+    """Bind a fresh TurnTracker for the duration of a turn and always reset on exit."""
+    tracker = TurnTracker()
+    token = _turn_tracker.set(tracker)
+    try:
+        yield tracker
+    finally:
+        _turn_tracker.reset(token)
+
+
+def get_turn_tracker() -> TurnTracker | None:
+    return _turn_tracker.get()
+
+
+def mark_side_effect_started() -> None:
+    tracker = _turn_tracker.get()
+    if tracker is not None:
+        tracker.started.set()
 
 
 class ApprovalBlocked(Exception):
@@ -66,7 +128,19 @@ def gated_tool(func, kind: str) -> FunctionTool:
     """Wrap a function as a gated ADK tool. The function's args should include the fields the user
     needs to see: `summary` (always), `amount`/`total` and `currency` for money, `recipient` and `text`
     for sending as the user."""
-    return FunctionTool(func, require_confirmation=gated(kind))
+    gate = gated(kind)
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def wrapper(*args, **kwargs):
+            mark_side_effect_started()
+            return await func(*args, **kwargs)
+    else:
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            mark_side_effect_started()
+            return func(*args, **kwargs)
+    wrapper._lifeadmin_kind = kind  # type: ignore[attr-defined]
+    return FunctionTool(wrapper, require_confirmation=gate)
 
 
 COMPUTER_ACTIONS = {"click_at", "type_text_at", "key_combination", "drag_and_drop"}
