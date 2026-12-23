@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>LifeAdmin: Architecture &amp; Multi-Agent Systems Guide (Early Prototype)</title>
+    <title>LifeAdmin: Architecture &amp; Multi-Agent Systems Guide (Prototype — Security Hardened Core)</title>
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -170,150 +170,146 @@
             <div class="meta-item"><strong>Target Project:</strong> YOUR_GCP_PROJECT_ID</div>
             <div class="meta-item"><strong>Region:</strong> us-central1 (NAM5 Firestore)</div>
             <div class="meta-item"><strong>Framework:</strong> Google ADK 2.x + Vertex AI</div>
-            <div class="meta-item"><strong>Persona Level:</strong> Practice CE (Level 300/400)</div>
-            <div class="meta-item"><strong>Status:</strong> <span class="badge badge-amber">Early Prototype: Not Production-Ready</span></div>
+            <div class="meta-item"><strong>Verification Suite:</strong> 261 tests (14 modules)</div>
+            <div class="meta-item"><strong>Status:</strong> <span class="badge badge-amber">Early Prototype: Phase 2–4 Open</span></div>
         </div>
     </div>
 
     <div class="callout warning">
-        <div class="callout-title">Early Prototype Notice — Do Not Deploy Live</div>
+        <div class="callout-title">Early Prototype Notice — Phase 2–4 Hardening Required Before Live Rollout</div>
         <p style="margin: 0 0 8px 0;">
-            This repository is an early prototype and demo harness, not ready for live Cloud Run deployment, shared projects, real user data, or live Stripe, Duffel, Twilio, or Google credentials. Several sections below distinguish <strong>implemented</strong> behavior from <strong>planned / target</strong> design.
+            Core authentication, fail-closed payment stopgaps, transactional approval/spend caps, worker auth, and runtime seam fixes (PRs #2–#10) are implemented and verified across 261 tests, but this repository is still an early prototype. Several Phase 2–4 production gaps remain:
         </p>
         <ul style="margin: 0;">
-            <li><strong>Stubbed booking paths:</strong> <code>book_hotel</code>, <code>book_ground_travel</code>, and <code>search_ground_travel</code> are stubs (the booking helpers currently call <code>charge_saved_card</code> before returning fabricated references). <code>search_flights</code> silently falls back to simulated offers on error or empty results; <code>search_hotels</code> and <code>get_hotel_rates</code> fall back when <code>DUFFEL_TOKEN</code> is unset or an exception is raised (returning empty lists on empty responses). <code>book_flight</code> charges before confirming Duffel status without refunding on failure, and <code>browser_worker.py</code> <code>pay</code>/<code>cancel</code> return <code>needs_human</code>.</li>
-            <li><strong><code>webnav</code> Cloud Run limitations:</strong> <code>webnav</code> currently launches Playwright Chromium in-process inside <code>lifeadmin-core</code> (whose <code>Dockerfile</code> does not install Chromium), stores a non-serializable browser handle in session state, and closes the browser on approval pause.</li>
-            <li><strong>Live-deploy caution:</strong> If an instance is already deployed with live credentials, immediately remove the <code>allUsers</code> <code>roles/run.invoker</code> IAM binding from <code>lifeadmin-browser-worker</code>, rotate <code>INTERNAL_API_KEY</code> and exposed webhook/API secrets, and audit Firestore <code>receipts</code> for unrefunded charges, live Duffel orders paired with <code>pi_sim_</code> payments, and open Stripe Issuing cards.</li>
+            <li><strong>Sessions, scheduling &amp; webhooks:</strong> <code>AGENT_ENGINE_ID</code> defaults to blank (<code>InMemorySessionService</code>), <code>due_tasks()</code> lacks transactional leasing, webhooks dispatch via in-process FastAPI <code>BackgroundTasks</code> instead of Cloud Tasks, and <code>delete_user_data()</code> does not yet purge <code>spend_daily</code>, revoke Google OAuth grants, or clear ADK/worker sessions.</li>
+            <li><strong>Browser &amp; <code>webnav</code> isolation:</strong> <code>webnav</code> still launches Playwright Chromium in-process inside <code>lifeadmin-core</code> (core <code>Dockerfile</code> omits Chromium and stores non-serializable <code>_computer</code> in session state), worker <code>_page()</code> lacks per-<code>user_id</code> locking, and SSRF route interception in <code>worker/security.py</code> / <code>app/harness/url_guard.py</code> still has DNS-rebinding TOCTOU, unintercepted WebSockets, and cross-origin <code>route.fulfill</code> origin drift.</li>
+            <li><strong>Payments, stubs &amp; indexes:</strong> <code>book_hotel</code>, <code>book_ground_travel</code>, and worker <code>pay</code>/<code>cancel</code> are fail-closed stopgaps (virtual card minting disabled); <code>book_flight</code> uses immediate Stripe capture with placeholder passenger PII fallback and no scheduled <code>pending_reconciliation</code> sweeper; <code>search_ground_travel</code> is stubbed; <code>search_hotels</code> needs Duffel Stays <code>geographic_coordinates</code>; no <code>firestore.indexes.json</code> is checked in; Dockerfiles run as root with unpinned packages; <code>forget_source("gmail")</code> is ungated and <code>makers</code> retains <code>SEND_AS_USER</code>.</li>
         </ul>
     </div>
 
     <h2>1. Executive Summary</h2>
     <p>
-        <strong>LifeAdmin</strong> is an early-prototype multi-agent personal assistant backend designed to automate real-world errands—including healthcare appointment scheduling, bill and utility resolution, vendor price negotiation, travel bookings, and government paperwork.
+        <strong>LifeAdmin</strong> is a prototype multi-agent personal assistant backend designed to automate real-world errands—including healthcare appointment scheduling, bill and utility resolution, vendor price negotiation, travel bookings, and government paperwork.
     </p>
     <p>
-        Unlike open-ended conversational chatbots that only synthesize information, LifeAdmin is built upon a <strong>stateful execution harness</strong> targeting APIs, webhooks, and browser automation. Its target design enforces a safety boundary powered by Google Agent Development Kit (ADK) 2.x tool confirmation so actions that spend money, communicate in the user's name, or touch credentials pause for human-in-the-loop (HITL) approval. At this baseline, that boundary has known gaps (for example, <code>set_standing_rule</code> is ungated, <code>max_amount=0</code> coerces to unlimited, and <code>webnav</code> uses a four-name blocklist) documented in Sections 4, 5, and 7.
+        Built upon a <strong>stateful execution harness</strong> on Google Agent Development Kit (ADK) 2.x, LifeAdmin enforces fail-closed ingress authentication (<code>app/auth.py</code>), per-call nonce isolation for untrusted content (<code>app/harness/guard.py</code>), explicit <code>YES &lt;id&gt;</code> / <code>NO &lt;id&gt;</code> tool confirmations (<code>app/harness/approvals.py</code>), and atomic UTC-day spend reservations in Firestore <code>spend_daily</code>. Remaining session durability, browser/network isolation, payment capture, and index/packaging gaps are tracked for Phases 2–4.
     </p>
 
     <div class="callout success">
         <div class="callout-title">Core Value Proposition</div>
         <p style="margin: 0;">
-            <strong>One Brain, Multiple Channels:</strong> The entire multi-agent hierarchy communicates through a unified, channel-agnostic messaging envelope (<code>Inbound &rarr; Outbound</code>). Users can interact via WhatsApp, iMessage, Email, or Web/Mobile apps while the underlying coordinator, specialist sub-agents, memory layer, and browser automation workers operate identically across every channel.
+            <strong>One Brain, Multiple Channels:</strong> The multi-agent hierarchy communicates through a unified, channel-agnostic messaging envelope (<code>Inbound &rarr; Outbound</code> in <code>app/envelope.py</code>). Users interact via WhatsApp, iMessage, Email, or Web/Mobile apps while the coordinator, specialist sub-agents, memory layer, and remote browser worker share one policy and approval engine.
         </p>
     </div>
 
     <h2>2. High-Level Topology (Google Cloud)</h2>
     <p>
-        The target architecture separates the orchestrator service from the browser worker service. At this baseline, <code>app/tools/browser.py</code> calls the separate <code>lifeadmin-browser-worker</code> service over HTTP, while <code>webnav</code> still launches Playwright Chromium in-process inside <code>lifeadmin-core</code> (and GCS profile mounting is not yet wired):
+        <code>app/tools/browser.py</code> calls the private <code>lifeadmin-browser-worker</code> Cloud Run service over HTTPS with Cloud Run IAM (<code>X-Serverless-Authorization</code>) plus shared secret auth (<code>X-Worker-Secret</code>), while <code>deploy_production.sh</code> mounts <code>gs://${PROJECT}-lifeadmin-profiles</code> to <code>/mnt/profiles</code> via GCSFuse (default <code>WORKER_CONCURRENCY=1</code>). Migrating <code>webnav</code> from in-process Playwright onto the remote worker is planned in Phase 3.
     </p>
 
     <div class="flow-diagram">
-                                      CLIENTS & CHANNELS
-                 ┌───────────────────────────────────────────────────────────┐
-                 │ WhatsApp (Twilio) │ iMessage (SendBlue) │ SendGrid Email │ Web / Mobile App │
-                 └─────────┬───────────────────┬───────────────────┬───────────────┬───────────┘
+                                      CLIENTS &amp; CHANNELS
+                 ┌─────────────────────────────────────────────────────────────────────────┐
+                 │ WhatsApp (Twilio HMAC) │ iMessage (HMAC-SHA256) │ Email (Basic Auth) │ Web / Mobile (OIDC JWT) │
+                 └─────────┬───────────────────────┬──────────────────────────┬──────────────────┬─────────┘
+                           │                       │                          │                  │
+                           ▼                       ▼                          ▼                  ▼
+                 ┌─────────────────────────────────────────────────────────────────────────────────────────┐
+                 │                        Cloud Run Core API Service (lifeadmin-core)                      │
+                 │                               Google ADK 2.x + FastAPI Runtime                          │
+                 │               - Fail-Closed Ingress &amp; OIDC Auth (app/auth.py)                           │
+                 │               - Nonce Wrapping &amp; Unverified-Sender Isolation (guard.py / core.py)       │
+                 │               - Transactional Approval &amp; Spend Cap Engine (approvals.py / state.py)     │
+                 └─────────┬───────────────────┬───────────────────┬───────────────┬───────────────────────┘
                            │                   │                   │               │
-                           ▼                   ▼                   ▼               ▼
-                 ┌─────────────────────────────────────────────────────────────────────────────┐
-                 │                Cloud Run Core API Service (lifeadmin-core)                  │
-                 │                     Google ADK 2.x + FastAPI Runtime                        │
-                 │               - Webhook Normalization (signature checks incomplete)         │
-                 │               - Channel-Agnostic Core Pipeline (core.py)                   │
-                 │               - Three-Tier Gated Tool Approval Engine (approvals.py)        │
-                 └─────────┬───────────────────┬───────────────────┬───────────────┬───────────┘
-                           │                   │                   │               │
-           HTTP POST (OIDC │     State &amp; Docs  │         Context   │       Secret  │  Cron Tick
-           not yet wired)  │                   │                   │               │
+           HTTPS + IAM ID  │     State &amp; Docs  │         Models    │       Secrets │  Cron Tick (OIDC /
+           + X-Worker-Secret│                  │                   │               │  X-Api-Key)
                            ▼                   ▼                   ▼               ▼           ▼
         ┌──────────────────────┐  ┌─────────────────┐  ┌───────────────┐ ┌───────────┐ ┌────────────┐
         │ Cloud Run Worker     │  │ Cloud Firestore │  │ Vertex AI     │ │ Secret    │ │ Cloud      │
-        │ (lifeadmin-browser-  │  │ (Native / nam5) │  │ Gemini Models │ │ Manager   │ │ Scheduler  │
-        │  worker)             │  ├─────────────────┤  ├───────────────┤ ├───────────┤ ├────────────┤
-        │                      │  │ - users         │  │ - Coordinator │ │ - api-keys│ │ - Periodic │
-        │ Playwright Headless  │  │ - tasks         │  │ - Specialists │ │ - tokens  │ │   holds &  │
-        │ Chromium Container   │  │ - approvals     │  │ - Computer-   │ │ - oauth-  │ │   watches  │
-        │ (2 vCPU / 4GiB RAM)  │  │ - memories      │  │   Use Model   │ │   secrets │ │   (every   │
-        │                      │  │ - receipts      │  │               │ │           │ │    5 min)  │
-        └──────────┬───────────┘  └─────────────────┘  └───────────────┘ └───────────┘ └────────────┘
-                   │
-                   ▼
+        │ (lifeadmin-browser-  │  │ (Native / nam5) │  │ Gemini 3.5 /  │ │ Manager   │ │ Scheduler  │
+        │  worker, IAM gated)  │  ├─────────────────┤  │ 3.8 Models    │ ├───────────┤ ├────────────┤
+        │                      │  │ - users         │  ├───────────────┤ │ - keys    │ │ - Holds &amp;  │
+        │ Playwright Headless  │  │ - tasks         │  │ - Coordinator │ │ - tokens  │ │   watches  │
+        │ Chromium Container   │  │ - approvals     │  │ - Specialists │ │ - worker  │ │   (every   │
+        │ (Gen2 / conc=1 / 4Gi)│  │ - spend_daily   │  │ - Computer-   │ │   secret  │ │    5 min)  │
+        └──────────┬───────────┘  │ - receipts      │  │   Use Model   │ └───────────┘ └────────────┘
+                   │              │ - memories      │  └───────────────┘
+                   ▼              └─────────────────┘
         ┌──────────────────────┐
         │ Cloud Storage (GCS)  │
-        │ Single Bucket Created│
-        │ (Not Mounted Yet)    │
+        │ GCSFuse Mounted at   │
+        │ /mnt/profiles        │
         └──────────────────────┘
     </div>
 
-    <h2>3. Cloud Infrastructure & GCP Products Used</h2>
+    <h2>3. Cloud Infrastructure &amp; GCP Products Used</h2>
     <table>
         <thead>
             <tr>
                 <th>Product / Service</th>
-                <th>Configuration & Sizing</th>
+                <th>Configuration &amp; Sizing</th>
                 <th>Role in Architecture</th>
             </tr>
         </thead>
         <tbody>
             <tr>
                 <td><strong>Cloud Run (Core)</strong><br><code>lifeadmin-core</code></td>
-                <td>Autoscaling (1–10 instances), concurrency: 20, <code>--no-cpu-throttling</code>, 300s timeout.</td>
-                <td>Hosts the primary FastAPI application and the Google ADK 2.x Multi-Agent engine. Note: <code>AGENT_ENGINE_ID</code> defaults to blank, so sessions use <code>InMemorySessionService</code> per instance (approval resume is not shared across 1–10 instances without a durable session backend).</td>
+                <td>Autoscaling (1–10 instances), concurrency: 20, <code>--no-cpu-throttling</code>, 300s timeout, configurable <code>CORE_ALLOW_UNAUTHENTICATED=true|false</code>.</td>
+                <td>Hosts the FastAPI ingress and Google ADK 2.x multi-agent runtime. Default env sets <code>AGENT_ENGINE_ID</code> blank (<code>InMemorySessionService</code>); Phase 2 switches production deploys to <code>VertexAiSessionService</code> after removing in-process <code>_computer</code> state in Phase 3.</td>
             </tr>
             <tr>
                 <td><strong>Cloud Run (Worker)</strong><br><code>lifeadmin-browser-worker</code></td>
-                <td>2 vCPU, 4 GiB memory, concurrency: 10 (no <code>--max-instances</code> cap yet), Playwright + Chromium runtime, <code>PROFILE_DIR=/mnt/profiles</code>.</td>
-                <td>Executes <code>read</code> and <code>fill_form</code> (<code>pay</code>/<code>cancel</code> are stubs returning <code>needs_human</code>) for <code>app/tools/browser.py</code>. <strong>Baseline gap:</strong> deployed with <code>--allow-unauthenticated</code> and no auth header or endpoint auth yet; <code>webnav</code> is not isolated here yet (it runs in-process inside <code>lifeadmin-core</code>).</td>
+                <td>Gen2 execution, 2 vCPU, 4 GiB RAM, default <code>WORKER_CONCURRENCY=1</code>, <code>--max-instances 5</code>, <code>--no-allow-unauthenticated</code>, <code>PROFILE_DIR=/mnt/profiles</code>.</td>
+                <td>Executes <code>read</code> and <code>fill_form</code> (<code>pay</code>/<code>cancel</code> return <code>needs_human</code>) behind <code>X-Worker-Secret</code> + IAM invoker auth, path-contained profile directories, and SSRF validation (<code>worker/security.py</code>). Still needs per-user distributed locking and WebSocket/DNS-pinning SSRF hardening (Phase 3).</td>
             </tr>
             <tr>
-                <td><strong>Vertex AI</strong><br>Gemini Models</td>
-                <td><code>GOOGLE_GENAI_USE_VERTEXAI=TRUE</code>, Region: <code>us-central1</code>.</td>
-                <td>Powers LLM agent reasoning, routing, attachment reading, and computer-use actions. <strong>Baseline gap:</strong> default IDs in code (<code>gemini-2.5-flash</code>, <code>gemini-2.5-pro</code>, <code>gemini-2.5-computer-use-preview-10-2025</code>) are retired/shut down on Vertex AI and must be updated to supported Gemini 3.x models.</td>
+                <td><strong>Vertex AI</strong><br>Gemini 3.x Models</td>
+                <td><code>GOOGLE_GENAI_USE_VERTEXAI=TRUE</code>, <code>MODEL=gemini-3.5-flash</code>, <code>SMART_MODEL=gemini-3.8-flash</code>, <code>COMPUTER_USE_MODEL=gemini-3.8-flash</code>.</td>
+                <td>Powers coordinator routing, domain specialists, multimodal attachment extraction, and visual computer use across supported Gemini 3.5/3.8 defaults.</td>
             </tr>
             <tr>
                 <td><strong>Cloud Firestore</strong><br>Native Mode (<code>nam5</code>)</td>
-                <td>Multi-region native document store.</td>
-                <td>Persists users, tasks, approvals, receipts, standing rules, costs, messages, deletions, <code>config/global</code>, and plain-text memories. <strong>Baseline gap:</strong> no <code>firestore.indexes.json</code> is checked in, so equality plus <code>order_by</code>/range queries (<code>memories</code>, <code>approvals</code>, <code>receipts</code>, <code>tasks</code>, and vendor-thread lookup in <code>adapters.py</code>) fall back to unbounded equality-filtered scans sorted or filtered in memory; <code>/voice/status</code> has no <code>try/except</code> fallback and relies on Firestore's default single-field index merge on <code>kind</code> and <code>payload.call_sid</code>.</td>
+                <td>Multi-region native document store with transactional approval, call-task, and <code>spend_daily</code> updates.</td>
+                <td>Persists users (including <code>oidc_sub</code> and <code>admin_paused</code>), tasks, approvals, <code>spend_daily</code> reservations, receipts, standing rules, costs, messages, deletions, and <code>config/global</code>. Fallback scans run on missing composite indexes until <code>firestore.indexes.json</code> is checked in (Phase 2).</td>
             </tr>
             <tr>
-                <td><strong>Cloud Storage (GCS)</strong><br>Standard Storage</td>
-                <td>Single bucket: <code>gs://${PROJECT}-lifeadmin-profiles</code> (created with <code>|| true</code>).</td>
-                <td><strong>Target (not yet implemented):</strong> persist Chromium profiles across scale-to-zero. At this baseline, <code>deploy_production.sh</code> creates one bucket (not per-user) and never mounts it to <code>/mnt/profiles</code> (no <code>--add-volume</code>), so profiles are ephemeral.</td>
+                <td><strong>Cloud Storage (GCS)</strong><br>GCSFuse Volume</td>
+                <td>Bucket <code>gs://${PROJECT}-lifeadmin-profiles</code> mounted via <code>--add-volume</code> / <code>--add-volume-mount</code> to <code>/mnt/profiles</code>.</td>
+                <td>Mounted to the browser worker with <code>roles/storage.objectAdmin</code> on the worker runtime service account. Shared multi-instance Chromium profile locks require a Firestore distributed lease in Phase 3.</td>
             </tr>
             <tr>
                 <td><strong>Secret Manager</strong><br>Secrets</td>
-                <td>Required by script: <code>internal-key</code>, <code>places-key</code> (placeholder if missing). Optional if present: <code>duffel-token</code>, <code>stripe-secret</code>, <code>twilio-token</code>, <code>google-oauth-secret</code>.</td>
-                <td>Injects configured secrets into <code>lifeadmin-core</code> as environment variables. <strong>Baseline gap:</strong> <code>imessage-webhook-secret</code> and several <code>.env.example</code> variables are not wired by <code>deploy_production.sh</code> yet.</td>
+                <td>Core required: <code>internal-key</code>, <code>places-key</code>, <code>worker-secret</code>; optional auto-bound secrets: <code>duffel-token</code>, <code>stripe-secret</code>, <code>twilio-token</code>, <code>google-oauth-secret</code>, <code>email-webhook-token</code>, <code>imessage-webhook-secret</code>, <code>sendgrid-api-key</code>, <code>imessage-api-key</code>.</td>
+                <td>Injected via <code>--set-secrets</code> alongside non-destructive <code>--update-env-vars</code> for channel and runtime variables. Missing webhook or worker secrets fail closed at HTTP 401/500 boundaries rather than bypassing auth.</td>
             </tr>
             <tr>
                 <td><strong>Cloud Scheduler</strong><br>HTTP Job (<code>*/5 * * * *</code>)</td>
-                <td>Target: <code>/scheduler/tick</code>.</td>
-                <td>Pings core every 5 minutes to run due holds and watches. <strong>Baseline gap:</strong> <code>deploy_production.sh</code> passes the default Compute SA for OIDC plus <code>X-Api-Key=${INTERNAL_API_KEY:-change-me}</code>, which mismatches the randomly generated <code>internal-key</code> secret unless set explicitly, and <code>/scheduler/tick</code> does not verify OIDC tokens yet.</td>
+                <td>Target: <code>/scheduler/tick</code> via OIDC token (or OIDC + <code>X-Api-Key</code> when <code>CORE_ALLOW_UNAUTHENTICATED=false</code>).</td>
+                <td>Triggers due <code>watch</code> and <code>hold</code> tasks (excluding open <code>call</code> tasks and null <code>next_run</code>). Verified by <code>auth.verify_scheduler_auth()</code> against <code>INTERNAL_API_KEY</code> or <code>SCHEDULER_SA_EMAIL</code>.</td>
             </tr>
         </tbody>
     </table>
 
     <h2>4. The Agentic Multi-Agent System (Google ADK 2.x)</h2>
     <p>
-        The intelligent layer is organized hierarchically using Google Agent Development Kit 2.x. It avoids monolithic prompts by decomposing complex requests into distinct, domain-specialized agents:
+        Requests enter through the <code>coordinator</code> and route via ADK 2 native sub-agent transfer across 10 specialists plus <code>webnav</code>.
     </p>
 
     <h3>4.1 The Coordinator (Root Agent)</h3>
     <p>
-        The <code>coordinator</code> (defined in <code>app/agents/root.py</code>) serves as the primary ingress controller. Before processing any user request, its <code>before_agent_callback</code> queries Firestore to assemble a consolidated <strong>Context Bundle</strong>:
+        <code>coordinator</code> (<code>app/agents/root.py</code>) anchors relative dates/times to the user's timezone, injects context via <code>before_agent_callback=ctxmod.load_into_state</code>, routes scheduler events prefixed with <code>WATCH DUE</code> or <code>CALL ENDED</code> cleanly, and delegates tasks to specialists:
     </p>
     <ul>
-        <li><strong>Profile & Household:</strong> User name, home address, family members, insurance provider, policy number.</li>
-        <li><strong>Spatiotemporal Anchor:</strong> Local timezone, exact local timestamp, and real-time local weather.</li>
-        <li><strong>Standing Rules & Active Tasks:</strong> Pre-authorized spending caps, active ticket watches, pending holds.</li>
-        <li><strong>User Memories:</strong> Fetches up to 30 plain-text memories from Firestore (<code>context.py</code>) and renders the first 15 into the prompt instruction (e.g., "prefers window seats", "allergic to penicillin").</li>
+        <li><strong>Profile &amp; Household:</strong> Name, address, family members, insurance provider, policy number, and timezone.</li>
+        <li><strong>Spatiotemporal Anchor:</strong> Local timestamp and live Open-Meteo weather.</li>
+        <li><strong>Standing Rules &amp; Open Tasks:</strong> Active pre-authorized rules (exact <code>action_label</code>, plus strictly positive <code>max_amount</code> for <code>MONEY_KINDS</code>) and open tasks/holds.</li>
+        <li><strong>User Memories:</strong> Fetches up to 30 plain-text Firestore memories and renders the first 15 into prompt instructions.</li>
     </ul>
-    <p>
-        The coordinator evaluates the request against this context and transfers control to the appropriate specialist via ADK 2's native <code>sub_agents</code> transfer protocol.
-    </p>
 
     <h3>4.2 The 10 Domain Specialists (11 <code>sub_agents</code> Total with <code>webnav</code>)</h3>
     <p>
-        <code>root_agent</code> mounts <strong>11 <code>sub_agents</code></strong> (<code>specialists.ALL + [webnav_agent]</code>). In addition to the specialist-specific tools highlighted below, <code>specialist()</code> in <code>app/agents/shared.py</code> attaches <code>MEMORY_TOOLS</code>, <code>TASK_TOOLS</code>, <code>CONTEXT_TOOLS</code>, and <code>SEARCH_TOOLS</code> to every domain specialist.
+        <code>root_agent</code> mounts <strong>11 <code>sub_agents</code></strong> (<code>specialists.ALL + [webnav_agent]</code>). Every domain specialist in <code>specialists.ALL</code> (10 specialists) receives <code>MEMORY_TOOLS</code>, <code>TASK_TOOLS</code>, <code>CONTEXT_TOOLS</code>, and <code>SEARCH_TOOLS</code> (while <code>webnav_agent</code> mounts <code>PerTurnComputerToolset</code>, <code>MEMORY_TOOLS</code>, and <code>TASK_TOOLS</code>).
     </p>
     <table>
         <thead>
@@ -326,68 +322,65 @@
         <tbody>
             <tr>
                 <td><strong>health</strong></td>
-                <td>Doctor, dental, and clinic discovery; in-network verification; prefills labeled intake forms (<code>fill_form</code> does not auto-submit); insurance superbill filing from photos.</td>
+                <td>Doctor/clinic discovery via Places, in-network shortlists, phone calls (<code>place_call</code> with <code>?task_id=</code> callback binding) and prefilled intake forms (<code>fill_form</code> does not auto-submit).</td>
                 <td><code>places.search_nearby</code>, <code>places.geocode</code>, <code>browser.read_page</code>, <code>messaging.place_call</code></td>
             </tr>
             <tr>
                 <td><strong>money</strong></td>
-                <td>Scans invoice/bill photos; audits unpaid toll notices; detects zombie subscriptions; invokes <code>browser.pay_on_site</code> (worker <code>pay</code> is currently stubbed; see Section 7 on virtual card caveats).</td>
+                <td>Audits bill/toll notices and subscriptions; <code>pay_on_site</code> and <code>mint_virtual_card</code> return <code>unsupported</code> stopgaps until per-site worker flows are implemented.</td>
                 <td><code>browser.pay_on_site</code>, <code>browser.read_page</code>, <code>browser.fill_form</code>, <code>browser.cancel_in_portal</code>, <code>gw.search_email</code></td>
             </tr>
             <tr>
                 <td><strong>vendors</strong></td>
-                <td>Outreaches to plumbers, mechanics, contractors; initiates WhatsApp negotiations as the user; compares quotes in plain text.</td>
+                <td>Outreaches via WhatsApp (<code>send_whatsapp</code>); inbound vendor replies are attributed fail-closed and marked <code>sender_verified=False</code> so commands/approvals cannot fire.</td>
                 <td><code>messaging.send_whatsapp</code>, <code>tasks.create_watch</code>, <code>places.travel_time</code></td>
             </tr>
             <tr>
                 <td><strong>travel</strong></td>
-                <td>Multi-airport flight search (Duffel Air v2 with simulated fallback); stubbed ground travel and hotel search/booking; airline voucher lookup from Gmail; calendar events.</td>
+                <td>Duffel Air v2 flight search and booking (<code>book_flight</code> validates offer ID + test/live parity, auto-refunds deterministic failures, logs <code>pending_reconciliation</code> on timeouts); <code>book_hotel</code> and <code>book_ground_travel</code> fail closed (<code>unsupported</code>).</td>
                 <td><code>travel.search_flights</code>, <code>travel.book_flight</code>, <code>travel.search_ground_travel</code>, <code>travel.book_ground_travel</code>, <code>travel.search_hotels</code>, <code>travel.get_hotel_rates</code>, <code>travel.book_hotel</code>, <code>gw.search_email</code>, <code>gw.create_calendar_event</code></td>
             </tr>
             <tr>
                 <td><strong>food</strong></td>
-                <td>Reads pages and prefills labeled forms on delivery platforms (<code>fill_form</code> does not auto-submit); delivery timing calculated from travel time and calendar schedule.</td>
+                <td>Reads delivery pages and prefills labeled forms timed against calendar and route travel times.</td>
                 <td><code>places.travel_time</code>, <code>gw.list_calendar</code>, <code>browser.read_page</code></td>
             </tr>
             <tr>
                 <td><strong>cancellations</strong></td>
-                <td>Discovers auto-renewal contract deadlines in emails; calls <code>browser.cancel_in_portal</code> (currently stubbed in worker); tracks refund receipts.</td>
+                <td>Finds renewal deadlines in Gmail, invokes <code>cancel_in_portal</code> (worker returns <code>needs_human</code>), and watches for refunds.</td>
                 <td><code>gw.search_email</code>, <code>browser.read_page</code>, <code>browser.fill_form</code>, <code>browser.cancel_in_portal</code>, <code>tasks.create_watch</code></td>
             </tr>
             <tr>
                 <td><strong>inbox</strong></td>
-                <td>Generates morning email digests; flags scheduling clashes; drafts replies in the user's tone. <em>Note:</em> unknown senders are labeled via <code>guard.score_sender</code> (advisory only; <code>known_contacts</code> is not yet populated).</td>
+                <td>Morning digests, calendar conflicts, CRLF-safe replies; OTP/2FA/reset emails blocked at search and read boundaries; fields wrapped with per-call nonces via <code>guard.wrap</code>.</td>
                 <td><code>gw.search_email</code>, <code>gw.read_email</code>, <code>gw.list_calendar</code>, <code>gw.send_email</code></td>
             </tr>
             <tr>
                 <td><strong>paperwork</strong></td>
-                <td>Decodes DMV letters, parking tickets, and government PDFs; prefills labeled web intake forms from user profile (<code>fill_form</code> does not auto-submit); prepares filing packets.</td>
+                <td>Extracts DMV/letter photos and prefills labeled portal forms without auto-submitting.</td>
                 <td><code>browser.fill_form</code>, <code>browser.read_page</code>, <code>memory_tools.save_profile</code>, <code>memory_tools.remember</code></td>
             </tr>
             <tr>
                 <td><strong>watches</strong></td>
-                <td>Autonomous cron monitors; polls sold-out concert tickets, DMV appointment slots, or flight fare drops every 5 minutes.</td>
+                <td>Cron monitors triggered by <code>/scheduler/tick</code>; <code>close_task_for_user</code> enforces task ownership before closing.</td>
                 <td><code>tasks.create_watch</code>, <code>tasks.hold_task</code>, <code>tasks.close_task</code>, <code>tasks.list_open_tasks</code></td>
             </tr>
             <tr>
                 <td><strong>makers</strong></td>
-                <td>Generates formal dispute letters, insurance appeal packets, and structured itineraries. <em>Note:</em> <code>specialists.py</code> currently attaches <code>INBOX_READ</code> and <code>SEND_AS_USER</code> (four gated tools plus free <code>messaging.handoff_script</code>) to <code>makers</code>, so it is <strong>not</strong> restricted to side-effect-free drafting at this baseline.</td>
-                <td><code>memory_tools.what_do_you_know</code>, <code>memory_tools.remember</code>, plus <code>INBOX_READ</code> and <code>SEND_AS_USER</code> (gated: <code>gw.send_email</code>, <code>messaging.send_whatsapp</code>, <code>messaging.place_call</code>, <code>gw.create_calendar_event</code>; free: <code>messaging.handoff_script</code>)</td>
+                <td>Drafts dispute letters, scripts, and itineraries. Currently mounts <code>INBOX_READ</code> and <code>SEND_AS_USER</code> (scheduled for least-privilege removal in Phase 4).</td>
+                <td><code>memory_tools.what_do_you_know</code>, <code>memory_tools.remember</code>, plus <code>INBOX_READ</code> and <code>SEND_AS_USER</code></td>
             </tr>
         </tbody>
     </table>
 
     <h3>4.3 Computer-Use Specialist: <code>webnav</code></h3>
     <p>
-        For arbitrary long-tail websites with no public API and unpredictable DOM hierarchies (such as regional train booking systems, county court portals, or insurance claim portals), LifeAdmin equips a specialized visual agent: <code>webnav_agent</code> (<code>app/agents/webnav.py</code>).
-    </p>
-    <p>
-        Configured at this baseline with <code>gemini-2.5-computer-use-preview-10-2025</code> (shut down on Vertex AI; must be upgraded alongside updating <code>checkout_backstop</code>), the model receives a screenshot rendered by <strong>in-process</strong> Playwright, identifies UI elements visually, and emits (x, y) click coordinates and keystrokes. <strong>Cloud Run limitation:</strong> <code>webnav</code> runs inside <code>lifeadmin-core</code> (not <code>lifeadmin-browser-worker</code>), the core <code>Dockerfile</code> omits Chromium, and <code>checkout_backstop</code> currently checks only four legacy tool names (<code>click_at</code>, <code>type_text_at</code>, <code>key_combination</code>, <code>drag_and_drop</code>) while skipping <code>kill_switch</code>/<code>paused</code>.
+        <code>webnav_agent</code> (<code>app/agents/webnav.py</code>) uses <code>COMPUTER_USE_MODEL=gemini-3.8-flash</code> with ADK 2's <code>PerTurnComputerToolset</code> and Playwright. Every tool invocation passes through <code>make_checkout_backstop</code> and <code>wrap_serialized_computer_tool</code> (<code>app/tools/computer.py</code>): it serializes per browser instance, enforces kill-switch/pause checks (marking <code>tracker.blocked</code> so approvals roll back on blocks), restricts unconfirmed checkout pages to <code>READ_ONLY_COMPUTER_ACTIONS</code>, and uses <code>_DeclineStubComputer</code> on declined confirmations so Chromium is never launched unnecessarily. Remaining work (Phase 3) moves Chromium off <code>lifeadmin-core</code> onto the remote worker.
     </p>
 
     <h2>5. The Three-Tier Tool Safety Gate (Human-in-the-Loop)</h2>
     <p>
-        The most critical architectural safeguard in LifeAdmin is the <strong>Three-Tier Tool Gate</strong> implemented in <code>app/harness/approvals.py</code> using ADK 2 native confirmation mechanisms:
+        Implemented in <code>app/harness/approvals.py</code> on ADK 2 tool confirmation and Firestore transactions:
     </p>
 
     <table>
@@ -401,69 +394,68 @@
         <tbody>
             <tr>
                 <td><span class="badge badge-green">FREE</span></td>
-                <td><code>weather.get_weather</code>, <code>places.*</code>, <code>browser.read_page</code>, <code>gw.search_email</code>, <code>gw.read_email</code>, <code>gw.list_calendar</code>, <code>memory_tools.*</code>, <code>tasks.*</code>, <code>travel.search_*</code>, <code>travel.get_hotel_rates</code>, <code>messaging.handoff_script</code>, <code>GoogleSearchTool</code></td>
-                <td>Executes without human interruption. Research, reading, comparing, and drafting are free. <em>Baseline caveat:</em> <code>memory_tools.set_standing_rule</code> is currently in this ungated set.</td>
+                <td><code>weather.get_weather</code>, <code>places.*</code>, <code>browser.read_page</code>, <code>gw.search_email</code>, <code>gw.read_email</code>, <code>gw.list_calendar</code>, read/profile/watch helpers, <code>travel.search_*</code>, <code>travel.get_hotel_rates</code>, <code>messaging.handoff_script</code>, <code>GoogleSearchTool</code></td>
+                <td>Runs without approval interruption. Phase 4 plans explicit gating for destructive memory mutations such as <code>forget_source("gmail")</code> and <code>cancel_standing_rule</code>.</td>
             </tr>
             <tr>
                 <td><span class="badge badge-amber">STANDING</span></td>
-                <td>Pre-approved actions capped at a specific dollar threshold (e.g. "auto-approve dry cleaning under $50").</td>
-                <td>Matches <code>action_label</code> and <code>max_amount</code> against <code>tool_context.state["standing_rules"]</code>. <em>Baseline caveats:</em> <code>condition</code> text is advisory (not code-enforced), gated tools do not yet declare <code>action_label</code> (so <code>_matches_standing_rule</code> falls back to <code>kind</code>: <code>pay</code>, <code>book</code>, <code>send_as_user</code>, <code>call_as_user</code>), and <code>set_standing_rule</code> coerces <code>max_amount=0</code> to <code>None</code> (unlimited).</td>
+                <td>Pre-approved actions with explicit <code>action_label</code> (and strictly positive <code>max_amount</code> for <code>MONEY_KINDS</code>).</td>
+                <td>Matches exact <code>action_label</code> and converts amounts to USD via <code>FX_RATES_TO_USD</code> while enforcing transactional <code>spend_daily</code> caps. Setting a new standing rule via <code>set_standing_rule</code> itself always requires explicit user confirmation (<code>policy_only_confirmation</code>).</td>
             </tr>
             <tr>
                 <td><span class="badge badge-purple">EVERY_TIME</span></td>
                 <td><code>send_email</code>, <code>send_whatsapp</code>, <code>place_call</code>, <code>create_calendar_event</code>, <code>fill_form</code>, <code>pay_on_site</code>, <code>cancel_in_portal</code>, <code>book_flight</code>, <code>book_ground_travel</code>, <code>book_hotel</code></td>
-                <td><strong>Pause:</strong> ADK raises a confirmation event. The engine creates an approval ticket in Firestore, formats <code>summary</code>, <code>total</code>/<code>amount</code>, <code>recipient</code>, and <code>text</code> (other fields such as <code>subject</code>, <code>url</code>, <code>fields</code>, and <code>approval_id</code> are not yet rendered), and sends it to the user until they reply <code>YES</code>.</td>
+                <td><strong>Pause:</strong> ADK emits <code>adk_request_confirmation</code>, creates a Firestore approval doc, renders all sensitive args + <code>Approval ID: &lt;id&gt;</code> with PAN redaction, and waits for explicit <code>YES &lt;id&gt;</code> or <code>NO &lt;id&gt;</code> from a verified channel.</td>
             </tr>
         </tbody>
     </table>
 
     <div class="callout">
-        <div class="callout-title">Resuming Paused Tool Executions</div>
+        <div class="callout-title">Transactional Approval &amp; Spend Cap Resume</div>
         <p style="margin: 0;">
-            The approval design keeps confirmation out of model outputs by relying on ADK's <code>adk_request_confirmation</code> flow. At this baseline, however, when a reply matches <code>YES</code> (including casual words such as <code>ok</code> or <code>go</code>, without verifying <code>sender_verified</code>), <code>core.py</code> picks the newest pending approval for the user (<code>limit(1)</code>, without matching an <code>approval_id</code>) and injects a plain ADK <code>FunctionResponse(confirmed=True)</code> (no HMAC or signature) into the session. In addition, <code>set_standing_rule</code> is currently ungated, so a model call can save a permissive standing rule until follow-up hardening lands.
+            Verified replies matching <code>YES &lt;id&gt;</code> or <code>NO &lt;id&gt;</code> claim the ticket atomically via <code>state.resolve_approval_atomic</code> (<code>pending &rarr; resolving/declining</code>), verify expiry (with naive UTC normalization in <code>pending_approval</code>), re-check kill switches and reserve funds atomically in <code>spend_daily</code> inside <code>gated_tool</code>, and finalize approvals to <code>approved</code>, <code>declined</code>, <code>pending</code> (rollback before side effects or on <code>ApprovalBlocked</code>), or <code>approved_uncertain</code> if a failure happens after a side effect starts.
         </p>
     </div>
 
-    <h2>6. Omni-Channel Integration & How to Use</h2>
+    <h2>6. Omni-Channel Integration &amp; How to Use</h2>
 
-    <h3>6.1 Testing via Terminal CLI</h3>
-    <pre><code># 1. Activate virtual environment
+    <h3>6.1 Automated Verification &amp; CLI</h3>
+    <pre><code># 1. Activate virtual environment and run full test suite (261 tests across 14 modules)
 source .venv/bin/activate
+pytest -q
 
-# 2. Run Automated Verification Suite
-python scripts/e2e_verify.py
+# 2. Enroll a user and link their Google OIDC `sub` claim for /api/message
+python -m app.admin enroll u_demo "Demo User" whatsapp=+16175550100 email=demo@example.com
+python -m app.admin link-oidc u_demo "&lt;google-oidc-sub&gt;"
 
-# 3. Launch Interactive Live Chat Session
+# 3. Interactive live chat (uses Google OIDC Bearer auth; prompts YES &lt;id&gt; / NO &lt;id&gt;)
 python scripts/chat.py</code></pre>
 
-    <h3>6.2 Direct REST API Usage (Web & Mobile Apps)</h3>
-    <pre><code># Generate authorized Google Cloud OIDC identity token
-TOKEN=$(gcloud auth print-identity-token)
-INTERNAL_KEY="your-internal-api-key"
+    <h3>6.2 Direct REST API Usage (Web &amp; Mobile Apps)</h3>
+    <pre><code># Caller identity is derived strictly from the verified Google OIDC JWT `sub` claim
+# (--audiences requires service-account credentials or --impersonate-service-account)
+TOKEN=$(gcloud auth print-identity-token --impersonate-service-account="CALLER_SA@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com" --audiences="YOUR_OIDC_AUDIENCE")
 CORE_URL="https://&lt;your-cloud-run-core-url&gt;"
 
-# Execute a conversational turn
 curl -X POST "$CORE_URL/api/message" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -H "X-User-Id: u_demo" \
-  -H "X-Api-Key: $INTERNAL_KEY" \
   -d '{"text": "Find me flights from Boston to New York tomorrow afternoon under $250."}'</code></pre>
 
-    <h3>6.3 WhatsApp & Messaging Channel Activation</h3>
+    <h3>6.3 Webhook &amp; Scheduler Activation</h3>
     <ul>
-        <li><strong>Twilio WhatsApp:</strong> Set the Incoming Message Webhook in Twilio Console to: <code>https://&lt;your-cloud-run-core-url&gt;/webhook/whatsapp</code>.</li>
-        <li><strong>iMessage (SendBlue/BlueBubbles):</strong> Point the webhook to: <code>https://&lt;your-cloud-run-core-url&gt;/webhook/imessage</code> with <code>IMESSAGE_WEBHOOK_SECRET</code>.</li>
-        <li><strong>SendGrid Email:</strong> Configure Inbound Parse hostname pointing to: <code>https://&lt;your-cloud-run-core-url&gt;/webhook/email</code>.</li>
+        <li><strong>Twilio WhatsApp &amp; Voice Status:</strong> Point webhooks to <code>https://&lt;your-cloud-run-core-url&gt;/webhook/whatsapp</code> and <code>/voice/status</code> with <code>TWILIO_AUTH_TOKEN</code> and canonical <code>PUBLIC_BASE_URL</code> set for <code>X-Twilio-Signature</code> validation.</li>
+        <li><strong>iMessage:</strong> Point the webhook to <code>https://&lt;your-cloud-run-core-url&gt;/webhook/imessage</code> and configure <code>IMESSAGE_WEBHOOK_SECRET</code> for <code>X-Signature</code> HMAC-SHA256 verification.</li>
+        <li><strong>SendGrid Email:</strong> Point Inbound Parse to <code>https://&lt;your-cloud-run-core-url&gt;/webhook/email</code> with HTTP Basic Auth password matching <code>EMAIL_WEBHOOK_TOKEN</code>.</li>
+        <li><strong>Cloud Scheduler:</strong> Configured automatically by <code>deploy_production.sh</code> to POST <code>/scheduler/tick</code> every 5 minutes using <code>SCHEDULER_SA_EMAIL</code> OIDC tokens (plus <code>X-Api-Key</code> when <code>CORE_ALLOW_UNAUTHENTICATED=false</code>).</li>
     </ul>
 
-    <h2>7. Operational Governance &amp; Security Controls (Current vs. Target)</h2>
+    <h2>7. Operational Governance &amp; Security Controls</h2>
     <ul>
-        <li><strong>Public Ingress (<code>allUsers</code>):</strong> <em>Target:</em> restrict <code>allUsers</code> and require authenticated callers. <em>Current baseline:</em> both <code>deploy.sh</code> and <code>deploy_production.sh</code> pass <code>--allow-unauthenticated</code> (unless blocked by your GCP organization policy), and <code>lifeadmin-browser-worker</code> does not enforce request auth yet.</li>
-        <li><strong>Webhook &amp; API Authentication:</strong> <em>Target:</em> fail-closed verification on every route and per-user OIDC JWT on <code>/api/message</code>. <em>Current baseline:</em> <code>/webhook/whatsapp</code>, <code>/webhook/email</code>, and <code>/voice/status</code> do not verify signatures; <code>/webhook/imessage</code> fails open when <code>IMESSAGE_WEBHOOK_SECRET</code> is blank; <code>/api/message</code> and <code>/scheduler/tick</code> fail open when <code>INTERNAL_API_KEY</code> is blank, and <code>/api/message</code> trusts caller-supplied <code>X-User-Id</code>.</li>
-        <li><strong>User Deletion (Partial):</strong> <em>Current baseline:</em> sending <code>DELETE</code> (after consent; <code>core.py</code> does not currently check <code>sender_verified</code> on commands) removes <code>users/{user_id}</code> (including stored <code>google_oauth</code> locally), plain-text memories (no embeddings/vector index), tasks, approvals, receipts, standing rules, costs, and messages, writing a plain dict record in <code>deletions</code> (no cryptographic signature). It does <strong>not</strong> yet purge ADK sessions or Playwright browser profiles, revoke OAuth grants at Google, or remove the <code>user_id</code> entry in <code>deletions</code>.</li>
-        <li><strong>Kill Switch &amp; Daily Cap:</strong> <em>Current baseline:</em> operators can set <code>config.kill_switch = true</code> in Firestore (<code>python -m app.admin kill on</code>). Both the kill switch and <code>daily_cap</code> are checked inside <code>approvals.gated()</code> for gated tools only; they are skipped by free tools and <code>webnav</code>, while <code>run_scheduled</code> skips checking <code>kill_switch</code> (as well as <code>paused</code> and <code>consented</code>) before launching a scheduled turn (gated tools invoked during that turn still run through <code>approvals.gated()</code>). <code>spent_today()</code> is non-transactional and returns <code>0.0</code> on Firestore errors.</li>
-        <li><strong>Virtual Card Payments:</strong> <em>Target:</em> disposable single-use virtual cards capped to the approved total. <em>Current baseline:</em> <code>payments.mint_virtual_card</code> uses <code>interval: "per_authorization"</code> (multi-use), omits <code>status="active"</code> (defaults inactive), discards <code>card.id</code> (never canceled), uses float <code>* 100</code> minor-unit scaling, and <code>browser.pay_on_site</code> passes card details to the stubbed worker <code>pay</code> action.</li>
+        <li><strong>Service Isolation:</strong> <code>lifeadmin-browser-worker</code> deploys with <code>--no-allow-unauthenticated</code> (forcing Cloud Run IAM + <code>X-Worker-Secret</code>), optional <code>--ingress internal</code> with VPC, and GCS profile storage mounted at <code>/mnt/profiles</code>. <code>lifeadmin-core</code> supports <code>CORE_ALLOW_UNAUTHENTICATED=true|false</code> in <code>deploy_production.sh</code>.</li>
+        <li><strong>Fail-Closed Ingress Auth (<code>app/auth.py</code>):</strong> Every external endpoint rejects missing secrets, invalid tokens, or invalid HMAC/Basic credentials with HTTP 401/403 before running body parsers or agent turns.</li>
+        <li><strong>Account Controls &amp; Deletion:</strong> Operators can pause compromised accounts independently of user <code>STOP</code>/<code>RESUME</code> via <code>python -m app.admin pause|resume &lt;user_id&gt;</code> (<code>admin_paused</code>), toggle the global kill switch (<code>python -m app.admin kill on|off</code>), or adjust USD caps (<code>cap &lt;user_id&gt; &lt;amount&gt;</code>). User <code>DELETE</code> removes Firestore profile/memory/task/approval/receipt/rule/cost/message documents; purging <code>spend_daily</code>, revoking Google OAuth grants, and cleaning worker/ADK sessions are tracked in Phase 2.</li>
+        <li><strong>Financial Stopgaps:</strong> Virtual card minting and stubbed portal/hotel/ground booking paths fail closed without charging cards. Live <code>book_flight</code> requires valid Duffel offer IDs, matching test/live keys, and transactional daily USD cap reservations (<code>spend_daily</code> + <code>FX_RATES_TO_USD</code>); moving Stripe capture to manual-only after Duffel confirmation and adding real passenger PII enforcement are targeted in Phase 3.</li>
     </ul>
 
 </body>
