@@ -104,8 +104,11 @@ class IMessage:
 
     @staticmethod
     def verify(body: bytes, signature: str) -> bool:
-        secret = os.environ.get("IMESSAGE_WEBHOOK_SECRET", "")
-        return not secret or hmac.compare_digest(hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(), signature or "")
+        secret = os.environ.get("IMESSAGE_WEBHOOK_SECRET", "").strip()
+        if not secret or not isinstance(signature, str) or not signature.strip():
+            return False
+        expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected.encode("utf-8"), signature.strip().lower().encode("utf-8"))
 
     @staticmethod
     def parse(payload: dict) -> Inbound | None:
