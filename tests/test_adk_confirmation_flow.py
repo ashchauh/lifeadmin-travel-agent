@@ -113,7 +113,6 @@ def harness(monkeypatch):
     monkeypatch.setattr(core.state, "log_message", lambda *_a: None)
     monkeypatch.setattr(core.state, "log_cost", lambda *_a, **_k: None)
     monkeypatch.setattr(core.state, "pending_approval", lambda _u: f.pending)
-    monkeypatch.setattr(core.state, "resolve_approval", lambda _a, _s: None)
 
     def resolve_approval_atomic(user_id, aid, from_statuses, to_status, *, check_expiry=True, ttl_minutes=30):
         del check_expiry, ttl_minutes

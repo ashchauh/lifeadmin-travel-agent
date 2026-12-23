@@ -72,12 +72,6 @@ class TurnTracker:
 _turn_tracker: ContextVar[TurnTracker | None] = ContextVar("_turn_tracker", default=None)
 
 
-def start_turn_tracker() -> TurnTracker:
-    tracker = TurnTracker()
-    _turn_tracker.set(tracker)
-    return tracker
-
-
 @contextmanager
 def turn_tracker_scope() -> Iterator[TurnTracker]:
     """Bind a fresh TurnTracker for the duration of a turn and always reset on exit."""

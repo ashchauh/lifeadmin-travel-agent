@@ -627,12 +627,12 @@ def test_gated_tool_wrapper_and_turn_tracker_reset_across_sequential_turns(monke
 
         monkeypatch.setattr(core.state, "log_cost", MagicMock(side_effect=RuntimeError("log boom")))
         monkeypatch.setattr(core, "runner", NS(run_async=run_succeed_with_side_effect))
-        with pytest.raises(RuntimeError, match="log boom"):
-            await core._run(
-                Inbound(user_id="u_third", channel="web", channel_address="addr_third", text="hi"),
-                {"user_id": "u_third", "session_id": "s_u_third", "profile": {}},
-                types.Content(role="user", parts=[types.Part(text="hi")]),
-            )
+        outs_cost = await core._run(
+            Inbound(user_id="u_third", channel="web", channel_address="addr_third", text="hi"),
+            {"user_id": "u_third", "session_id": "s_u_third", "profile": {}},
+            types.Content(role="user", parts=[types.Part(text="hi")]),
+        )
+        assert outs_cost and outs_cost[0].user_id == "u_third"
         assert approvals.get_turn_tracker() is None
 
     asyncio.run(exercise())

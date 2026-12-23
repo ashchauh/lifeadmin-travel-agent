@@ -282,7 +282,7 @@ async def _fetch_attachment_bytes(url: str) -> bytes:
 async def _user_content(inb: Inbound) -> types.Content:
     parts = []
     text = inb.text
-    if not inb.sender_verified:
+    if not inb.sender_verified and inb.wrap_text:
         text = guard.wrap(f"{inb.channel} message from {inb.channel_address}", text)
     if text:
         parts.append(types.Part(text=text))
@@ -395,7 +395,10 @@ async def _run_with_tracker(
         else:
             outs.append(_reply(inb, "Something broke on my side. Nothing was sent or paid. Want me to try again?", user=user))
     finally:
-        state.log_cost(inb.user_id, session_id, in_tok, out_tok, tool_calls, (in_tok * PRICE_IN + out_tok * PRICE_OUT) / 1e6, last_agent)
+        try:
+            state.log_cost(inb.user_id, session_id, in_tok, out_tok, tool_calls, (in_tok * PRICE_IN + out_tok * PRICE_OUT) / 1e6, last_agent)
+        except Exception:
+            log.exception("Failed to log turn cost for %s", inb.user_id)
 
     text = "\n".join(t for t in texts if t).strip()
     if text and not any(o.kind == "approval_request" and text in o.text for o in outs):

@@ -89,7 +89,6 @@ def demo(monkeypatch):
     monkeypatch.setattr(core.state, "log_cost", lambda *a, **k: None)
     monkeypatch.setattr(core.state, "update_user", lambda u, **k: f.user.update(k))
     monkeypatch.setattr(core.state, "pending_approval", lambda u: f.pending)
-    monkeypatch.setattr(core.state, "resolve_approval", lambda a, s: None)
 
     def resolve_approval_atomic(user_id, aid, from_statuses, to_status, *, check_expiry=True, ttl_minutes=30):
         del check_expiry, ttl_minutes

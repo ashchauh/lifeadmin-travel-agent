@@ -181,7 +181,9 @@ async def voice_status(
     raw_status = (form_dict.get("CallStatus") or "").strip()
     terminal_status = _VOICE_TERMINAL_STATUS.get(raw_status)
     if terminal_status:
-        t = state.claim_call_task(call_sid, terminal_status)
+        raw_task_id = request.query_params.get("task_id")
+        task_id = raw_task_id.strip() if isinstance(raw_task_id, str) and raw_task_id.strip() else None
+        t = state.claim_call_task(call_sid, terminal_status, task_id=task_id)
         if t:
             uid = t.get("user_id")
             user = state.get_user(uid) if isinstance(uid, str) and uid.strip() else None
@@ -200,6 +202,7 @@ async def voice_status(
                     "Report to the user and close the task."
                 ),
                 sender_verified=False,
+                wrap_text=False,
             )
             bg.add_task(_process, inb)
     return Response(status_code=200)
