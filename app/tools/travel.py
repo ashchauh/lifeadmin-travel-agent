@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import re
+import urllib.parse
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -336,6 +337,13 @@ def book_flight(offer_id: str, total: str, currency: str, summary: str, tool_con
         state.write_receipt(uid, "flight", rec)
         return rec
 
+    if not duffel.is_valid_offer_id(clean_offer_id):
+        return {
+            "status": "error",
+            "error": "invalid offer_id",
+            "offer_id": clean_offer_id,
+        }
+
     stripe_key = os.environ.get("STRIPE_SECRET_KEY", "").strip()
     if stripe_key:
         stripe_is_test = stripe_key.startswith(("sk_test_", "rk_test_"))
@@ -587,20 +595,27 @@ def search_hotels(city: str, check_in: str = "", check_out: str = "", guests: in
         except Exception:
             pass
 
-    # Reliable fallback hotel catalog
+    # Reliable fallback hotel catalog (slugify city so fallback IDs always satisfy get_hotel_rates validation)
+    city_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", (city or "city").strip()).strip("_")[:64] or "city"
     hotels = [
-        {"search_result_id": f"htl_marriott_{city}", "name": f"Marriott Downtown {city}", "rating": "4.5", "total": "219.00", "currency": "USD"},
-        {"search_result_id": f"htl_hilton_{city}", "name": f"Hilton Garden Inn {city}", "rating": "4.3", "total": "189.00", "currency": "USD"},
-        {"search_result_id": f"htl_hyatt_{city}", "name": f"Hyatt Regency {city}", "rating": "4.6", "total": "235.00", "currency": "USD"}
+        {"search_result_id": f"htl_marriott_{city_slug}", "name": f"Marriott Downtown {city}", "rating": "4.5", "total": "219.00", "currency": "USD"},
+        {"search_result_id": f"htl_hilton_{city_slug}", "name": f"Hilton Garden Inn {city}", "rating": "4.3", "total": "189.00", "currency": "USD"},
+        {"search_result_id": f"htl_hyatt_{city_slug}", "name": f"Hyatt Regency {city}", "rating": "4.6", "total": "235.00", "currency": "USD"}
     ]
     return {"hotels": hotels[:max_results]}
 
 
+_SEARCH_RESULT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
 def get_hotel_rates(search_result_id: str) -> dict:
     """Bookable rates for one hotel. Free."""
+    if not isinstance(search_result_id, str) or not _SEARCH_RESULT_ID_RE.fullmatch(search_result_id):
+        return {"error": "invalid search_result_id"}
+    quoted_id = urllib.parse.quote(search_result_id, safe="")
     if duffel.get_duffel_token():
         try:
-            res = _post(f"/stays/search_results/{search_result_id}/actions/fetch_all_rates", {})
+            res = _post(f"/stays/search_results/{quoted_id}/actions/fetch_all_rates", {})
             return {"rates": [{"rate_id": rt["id"], "room": room["name"], "board": rt.get("board_type"),
                                "cancellable": rt.get("cancellation_timeline") is not None, "total": rt["total_amount"],
                                "currency": rt["total_currency"]} for room in res["accommodation"]["rooms"] for rt in room["rates"]]}

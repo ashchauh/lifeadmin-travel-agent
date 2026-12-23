@@ -1,21 +1,30 @@
 """Outbound messaging and calls as the user, via Twilio. All sending is GATED: the user sees the exact
 text or call script first. Replies from vendors come back through the WhatsApp webhook and are wrapped
 as data by the channel adapter."""
+import logging
 import os
+import urllib.parse
+
 import httpx
 from google.adk.tools import ToolContext
 
 from app.harness import state
 
-SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
-TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
-WA_FROM = os.environ.get("TWILIO_WHATSAPP_FROM", "")   # "whatsapp:+1..."
-VOICE_FROM = os.environ.get("TWILIO_VOICE_FROM", "")
-VOICE_AGENT_URL = os.environ.get("VOICE_AGENT_URL", "")  # webhook that streams audio to Gemini Live
+log = logging.getLogger(__name__)
 
 
 def _twilio(path: str, data: dict) -> dict:
-    r = httpx.post(f"https://api.twilio.com/2010-04-01/Accounts/{SID}/{path}.json", data=data, auth=(SID, TOKEN), timeout=20)
+    sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    if not sid or not token:
+        raise RuntimeError("Twilio credentials are not configured.")
+    quoted_sid = urllib.parse.quote(sid, safe="")
+    r = httpx.post(
+        f"https://api.twilio.com/2010-04-01/Accounts/{quoted_sid}/{path}.json",
+        data=data,
+        auth=(sid, token),
+        timeout=20,
+    )
     r.raise_for_status()
     return r.json()
 
@@ -29,9 +38,12 @@ def send_whatsapp(recipient: str, text: str, summary: str, tool_context: ToolCon
         summary: one line for the approval prompt, e.g. "Ask Mumbai T-shirt vendor for 40-piece quote".
         vendor_tag: optional label to group a negotiation (e.g. "wedding-merch").
     """
-    if not SID:
+    sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    wa_from = os.environ.get("TWILIO_WHATSAPP_FROM", "").strip()
+    if not sid or not token or not wa_from:
         return {"error": "Twilio not configured."}
-    res = _twilio("Messages", {"From": WA_FROM, "To": f"whatsapp:{recipient}", "Body": text})
+    res = _twilio("Messages", {"From": wa_from, "To": f"whatsapp:{recipient}", "Body": text})
     state.write_receipt(tool_context.state["user_id"], "whatsapp_sent",
                         {"summary": summary, "to": recipient, "sid": res["sid"], "vendor_tag": vendor_tag})
     return {"sent": True, "sid": res["sid"]}
@@ -47,14 +59,54 @@ def place_call(recipient: str, text: str, summary: str, tool_context: ToolContex
         summary: one line for the approval prompt, e.g. "Call Sparkle Cleaning for Saturday availability".
         goal: what a successful call returns, e.g. "available slots and quote".
     """
-    if not SID or not VOICE_AGENT_URL:
+    sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    voice_from = os.environ.get("TWILIO_VOICE_FROM", "").strip()
+    voice_agent_url = os.environ.get("VOICE_AGENT_URL", "").strip()
+    public_base_url = os.environ.get("PUBLIC_BASE_URL", "").strip()
+    if not sid or not token or not voice_from or not voice_agent_url:
         return {"error": "Voice calling not configured. Give the user the number and a script instead."}
-    res = _twilio("Calls", {"From": VOICE_FROM, "To": recipient,
-                            "Url": f"{VOICE_AGENT_URL}?user={tool_context.state['user_id']}&goal={goal}",
-                            "StatusCallback": f"{VOICE_AGENT_URL}/status"})
-    tid = state.create_task(tool_context.state["user_id"], "call", summary, None, None,
-                            {"call_sid": res["sid"], "script": text, "goal": goal})
-    return {"calling": True, "call_sid": res["sid"], "task_id": tid,
+    if not public_base_url:
+        return {"error": "PUBLIC_BASE_URL is not configured; cannot register voice status callback."}
+
+    uid = tool_context.state["user_id"]
+    parsed_voice = urllib.parse.urlsplit(voice_agent_url)
+    extra_query = urllib.parse.urlencode({"user": uid, "goal": goal or ""})
+    existing_query = parsed_voice.query.rstrip("&")
+    merged_query = f"{existing_query}&{extra_query}" if existing_query else extra_query
+    call_url = urllib.parse.urlunsplit(
+        (parsed_voice.scheme, parsed_voice.netloc, parsed_voice.path, merged_query, parsed_voice.fragment)
+    )
+    status_callback = f"{public_base_url.rstrip('/')}/voice/status"
+
+    tid = state.create_task(
+        uid,
+        "call",
+        summary,
+        None,
+        None,
+        {"script": text, "goal": goal, "recipient": recipient},
+        status="pending",
+    )
+    try:
+        res = _twilio(
+            "Calls",
+            {
+                "From": voice_from,
+                "To": recipient,
+                "Url": call_url,
+                "StatusCallback": status_callback,
+            },
+        )
+        call_sid = res["sid"]
+    except Exception:
+        try:
+            state.close_task(tid, "failed")
+        except Exception:
+            log.warning("Failed to mark call task %s failed after Twilio error", tid, exc_info=True)
+        raise
+    state.update_task_payload(tid, {"call_sid": call_sid}, status="open")
+    return {"calling": True, "call_sid": call_sid, "task_id": tid,
             "note": "The call result will arrive as a follow-up message when it ends."}
 
 
