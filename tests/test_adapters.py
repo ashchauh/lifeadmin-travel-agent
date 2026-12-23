@@ -1,11 +1,20 @@
+import base64
+import hashlib
+import hmac
+import urllib.parse
 from types import SimpleNamespace as NS
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main
+from app import auth, main
 from app.channels import adapters
 from app.harness import approvals, state
+
+
+def _twilio_sig(token: str, url: str, items: list[tuple[str, str]]) -> str:
+    payload = url + "".join(f"{k}{v}" for k, v in sorted(set(items)))
+    return base64.b64encode(hmac.new(token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha1).digest()).decode("ascii")
 
 
 def test_whatsapp_user_message(monkeypatch):
@@ -33,9 +42,20 @@ def test_adapters_num_media_web_channel_empty_addr_ambiguous_vendor_and_400(monk
         with pytest.raises(ValueError):
             adapters.WhatsApp.parse({"From": "whatsapp:+1555", "NumMedia": bad_num})
 
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "tw_test_tok")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://core.example.com")
     client = TestClient(main.app)
     for bad_form_num in ("999", "-1", "abc"):
-        resp = client.post("/webhook/whatsapp", data={"From": "whatsapp:+1555", "NumMedia": bad_form_num})
+        form_items = [("From", "whatsapp:+1555"), ("NumMedia", bad_form_num)]
+        sig = _twilio_sig("tw_test_tok", "https://core.example.com/webhook/whatsapp", form_items)
+        resp = client.post(
+            "/webhook/whatsapp",
+            headers={
+                "X-Twilio-Signature": sig,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            content=urllib.parse.urlencode(form_items),
+        )
         assert resp.status_code == 400
 
     # 2. Invalid Web.parse channel/attachments (including unhashable list/dict and >10 attachments)
@@ -53,13 +73,14 @@ def test_adapters_num_media_web_channel_empty_addr_ambiguous_vendor_and_400(monk
         with pytest.raises(ValueError):
             adapters.Web.parse(bad_payload, "u1")
 
-    monkeypatch.setattr(main, "API_KEY", "")
+    monkeypatch.setattr(auth, "verify_google_oidc", lambda _a: {"sub": "sub_u1", "aud": "client-1"})
+    monkeypatch.setattr(state, "find_user_by_oidc_sub", lambda s: {"user_id": "u1"} if s == "sub_u1" else None)
     for bad_json in (
         {"channel": "whatsapp", "text": "hi"},
         {"channel": ["web"], "text": "hi"},
         {"channel": {}, "text": "hi"},
     ):
-        resp_web = client.post("/api/message", headers={"X-User-Id": "u1"}, json=bad_json)
+        resp_web = client.post("/api/message", headers={"Authorization": "Bearer ok"}, json=bad_json)
         assert resp_web.status_code == 400
 
     # 3. Empty/whitespace address returns None without calling Firestore or _owner_of_vendor_thread.

@@ -53,6 +53,16 @@ def find_user_by_address(channel: str, address: str) -> dict | None:
     return docs[0].to_dict() if docs else None
 
 
+def find_user_by_oidc_sub(sub: str) -> dict | None:
+    """Look up a user by Google OIDC subject, failing closed (None) on missing or duplicate links."""
+    if not isinstance(sub, str) or not sub.strip():
+        return None
+    docs = list(db().collection("users").where("oidc_sub", "==", sub.strip()).limit(2).stream())
+    if len(docs) != 1:
+        return None
+    return docs[0].to_dict()
+
+
 # memories (source-tagged so they can be deleted by source)
 def add_memory(user_id: str, text: str, source: str, category: str = "fact") -> str:
     mid = new_id()
@@ -556,6 +566,40 @@ def update_task_payload(tid: str, fields: dict, status: str | None = None) -> No
         upd["status"] = status
     if upd:
         db().collection("tasks").document(tid).update(upd)
+
+
+_CALL_TERMINAL_STATUSES = frozenset({"done", "failed", "busy", "no-answer", "orphaned"})
+
+
+def claim_call_task(call_sid: str, terminal_status: str) -> dict | None:
+    """Atomically claim an open call task by payload.call_sid (single-field index) and close it."""
+    if not isinstance(call_sid, str) or not call_sid.strip():
+        return None
+    if terminal_status not in _CALL_TERMINAL_STATUSES:
+        raise ValueError(f"Invalid call terminal status: {terminal_status!r}")
+    clean_sid = call_sid.strip()
+    matches = list(db().collection("tasks").where("payload.call_sid", "==", clean_sid).limit(2).stream())
+    if len(matches) != 1:
+        return None
+    match_doc = matches[0].to_dict() or {}
+    tid = getattr(matches[0], "id", None) or match_doc.get("id")
+    if not isinstance(tid, str) or not tid.strip():
+        return None
+    ref = db().collection("tasks").document(tid)
+
+    @firestore.transactional
+    def _claim_in_tx(tx) -> dict | None:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return None
+        doc = snap.to_dict() or {}
+        if doc.get("kind") != "call" or doc.get("status") != "open":
+            return None
+        closed_at = now()
+        tx.update(ref, {"status": terminal_status, "closed_at": closed_at})
+        return {**doc, "id": doc.get("id") or tid, "status": terminal_status, "closed_at": closed_at}
+
+    return _claim_in_tx(db().transaction())
 
 
 # misc
