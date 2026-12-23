@@ -86,6 +86,41 @@ def verify_internal_api_key(x_api_key: str | None) -> bool:
     return _const_eq(x_api_key, expected)
 
 
+def _verify_service_account_oidc(
+    authorization: str | None,
+    *,
+    expected_sa: str,
+    public_base: str,
+    label: str,
+) -> None:
+    """Verify a service-account OIDC JWT against expected_sa, email_verified=True, and aud==public_base."""
+    token = _extract_bearer_token(authorization)
+    try:
+        claims = id_token.verify_oauth2_token(
+            token,
+            _oidc_request(),
+            audience=None,
+            clock_skew_in_seconds=10,
+        )
+    except google_auth_exceptions.TransportError as exc:
+        raise HTTPException(status_code=503, detail=f"Unable to verify {label} identity token right now.") from exc
+    except (ValueError, google_auth_exceptions.GoogleAuthError, KeyError) as exc:
+        raise HTTPException(status_code=401, detail=f"Invalid {label} identity token.") from exc
+
+    if not isinstance(claims, dict):
+        raise HTTPException(status_code=401, detail=f"Invalid {label} token claims.")
+    email = claims.get("email")
+    aud = claims.get("aud")
+    if (
+        not isinstance(email, str)
+        or email.strip().lower() != expected_sa.lower()
+        or claims.get("email_verified") is not True
+        or not isinstance(aud, str)
+        or aud != public_base
+    ):
+        raise HTTPException(status_code=401, detail=f"Unauthorized {label} identity token.")
+
+
 def verify_scheduler_auth(x_api_key: str | None, authorization: str | None) -> None:
     """Authorize /scheduler/tick via valid X-Api-Key or verified Cloud Scheduler Google OIDC JWT."""
     if verify_internal_api_key(x_api_key):
@@ -96,31 +131,33 @@ def verify_scheduler_auth(x_api_key: str | None, authorization: str | None) -> N
     if not expected_sa or not public_base:
         raise HTTPException(status_code=401, detail="Unauthorized scheduler request.")
 
-    token = _extract_bearer_token(authorization)
-    try:
-        claims = id_token.verify_oauth2_token(
-            token,
-            _oidc_request(),
-            audience=None,
-            clock_skew_in_seconds=10,
-        )
-    except google_auth_exceptions.TransportError as exc:
-        raise HTTPException(status_code=503, detail="Unable to verify scheduler identity token right now.") from exc
-    except (ValueError, google_auth_exceptions.GoogleAuthError, KeyError) as exc:
-        raise HTTPException(status_code=401, detail="Invalid scheduler identity token.") from exc
+    _verify_service_account_oidc(
+        authorization,
+        expected_sa=expected_sa,
+        public_base=public_base,
+        label="scheduler",
+    )
 
-    if not isinstance(claims, dict):
-        raise HTTPException(status_code=401, detail="Invalid scheduler token claims.")
-    email = claims.get("email")
-    aud = claims.get("aud")
+
+def verify_tasks_auth(x_api_key: str | None, authorization: str | None) -> None:
+    """Authorize /tasks/process via Cloud Tasks OIDC JWT (or X-Api-Key only when explicitly enabled)."""
     if (
-        not isinstance(email, str)
-        or email.strip().lower() != expected_sa.lower()
-        or claims.get("email_verified") is not True
-        or not isinstance(aud, str)
-        or aud != public_base
+        os.environ.get("TASKS_ALLOW_INTERNAL_API_KEY", "").strip().lower() == "true"
+        and verify_internal_api_key(x_api_key)
     ):
-        raise HTTPException(status_code=401, detail="Unauthorized scheduler identity token.")
+        return
+
+    expected_sa = os.environ.get("TASKS_SA_EMAIL", "").strip()
+    public_base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not expected_sa or not public_base:
+        raise HTTPException(status_code=401, detail="Unauthorized tasks request.")
+
+    _verify_service_account_oidc(
+        authorization,
+        expected_sa=expected_sa,
+        public_base=public_base,
+        label="tasks",
+    )
 
 
 def build_external_url(request: Request) -> str:

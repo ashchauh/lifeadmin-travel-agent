@@ -20,6 +20,10 @@ FX_RATES_TO_USD="${FX_RATES_TO_USD:-}"
 OIDC_AUDIENCES="${OIDC_AUDIENCES:-}"
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
 SCHEDULER_SA_EMAIL="${SCHEDULER_SA_EMAIL:-}"
+ASYNC_DISPATCH_MODE="${ASYNC_DISPATCH_MODE:-cloud_tasks}"
+CLOUD_TASKS_QUEUE="${CLOUD_TASKS_QUEUE:-lifeadmin-webhook-queue}"
+TASKS_SA_EMAIL="${TASKS_SA_EMAIL:-}"
+EMAIL_VERIFIED_DOMAINS="${EMAIL_VERIFIED_DOMAINS:-}"
 ALLOWED_MEDIA_HOSTS="${ALLOWED_MEDIA_HOSTS:-}"
 CORE_SA="${CORE_SA:-}"
 CORE_ALLOW_UNAUTHENTICATED="${CORE_ALLOW_UNAUTHENTICATED:-true}"
@@ -46,6 +50,10 @@ if [ "$DEPLOY_FIRESTORE_INDEXES" != "true" ] && [ "$DEPLOY_FIRESTORE_INDEXES" !=
   echo "Error: DEPLOY_FIRESTORE_INDEXES must be 'true' or 'false'." >&2
   exit 1
 fi
+if [ "$ASYNC_DISPATCH_MODE" != "cloud_tasks" ] && [ "$ASYNC_DISPATCH_MODE" != "inline" ]; then
+  echo "Error: ASYNC_DISPATCH_MODE must be 'cloud_tasks' or 'inline'." >&2
+  exit 1
+fi
 
 if { [ -n "$VPC_NETWORK" ] && [ -z "$VPC_SUBNET" ]; } || { [ -z "$VPC_NETWORK" ] && [ -n "$VPC_SUBNET" ]; }; then
   echo "Error: Set both VPC_NETWORK and VPC_SUBNET together, or leave both empty." >&2
@@ -64,6 +72,7 @@ gcloud services enable \
   aiplatform.googleapis.com \
   secretmanager.googleapis.com \
   cloudscheduler.googleapis.com \
+  cloudtasks.googleapis.com \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   --project "$PROJECT"
@@ -117,6 +126,7 @@ PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNum
 SA_COMPUTE="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 CORE_INVOKER_SA="${CORE_SA:-$SA_COMPUTE}"
 SCHEDULER_SA="${SCHEDULER_SA_EMAIL:-$SA_COMPUTE}"
+TASKS_SA="${TASKS_SA_EMAIL:-$CORE_INVOKER_SA}"
 
 if ! gcloud secrets describe internal-key --project "$PROJECT" >/dev/null 2>&1; then
   echo "--> Creating secret 'internal-key' in Secret Manager..."
@@ -180,6 +190,35 @@ grant_worker_bucket_access() {
     --role="roles/storage.objectAdmin" >/dev/null
 }
 
+configure_cloud_tasks() {
+  if [ "$ASYNC_DISPATCH_MODE" != "cloud_tasks" ]; then
+    return 0
+  fi
+  echo "--> Configuring Cloud Tasks queue ($CLOUD_TASKS_QUEUE)..."
+  if gcloud tasks queues describe "$CLOUD_TASKS_QUEUE" --location "$REGION" --project "$PROJECT" >/dev/null 2>&1; then
+    gcloud tasks queues update "$CLOUD_TASKS_QUEUE" \
+      --location "$REGION" \
+      --project "$PROJECT" \
+      --max-attempts=5 \
+      --max-dispatches-per-second=20
+  else
+    gcloud tasks queues create "$CLOUD_TASKS_QUEUE" \
+      --location "$REGION" \
+      --project "$PROJECT" \
+      --max-attempts=5 \
+      --max-dispatches-per-second=20
+  fi
+  gcloud tasks queues add-iam-policy-binding "$CLOUD_TASKS_QUEUE" \
+    --location "$REGION" \
+    --project "$PROJECT" \
+    --member="serviceAccount:${CORE_INVOKER_SA}" \
+    --role="roles/cloudtasks.enqueuer" >/dev/null
+  gcloud iam service-accounts add-iam-policy-binding "$TASKS_SA" \
+    --project "$PROJECT" \
+    --member="serviceAccount:${CORE_INVOKER_SA}" \
+    --role="roles/iam.serviceAccountUser" >/dev/null
+}
+
 deploy_worker() {
   echo "--> Deploying Browser Worker Microservice ($WORKER_SVC)..."
   # Note: When VPC_NETWORK/VPC_SUBNET are set, --ingress internal requires core Direct VPC egress
@@ -211,9 +250,13 @@ deploy_worker() {
 deploy_core() {
   local worker_url="$1"
   echo "--> Deploying Core Service ($CORE_SVC)..."
-  local core_env="^|^GOOGLE_CLOUD_PROJECT=${PROJECT}|GOOGLE_CLOUD_LOCATION=${REGION}|GOOGLE_GENAI_USE_VERTEXAI=TRUE|MODEL=${MODEL}|SMART_MODEL=${SMART_MODEL}|COMPUTER_USE_MODEL=${COMPUTER_USE_MODEL}|BROWSER_WORKER_URL=${worker_url}|SCHEDULER_SA_EMAIL=${SCHEDULER_SA}"
+  local tasks_key_flag="false"
+  if [ "$CORE_ALLOW_UNAUTHENTICATED" = "false" ]; then
+    tasks_key_flag="true"
+  fi
+  local core_env="^|^GOOGLE_CLOUD_PROJECT=${PROJECT}|GOOGLE_CLOUD_LOCATION=${REGION}|GOOGLE_GENAI_USE_VERTEXAI=TRUE|MODEL=${MODEL}|SMART_MODEL=${SMART_MODEL}|COMPUTER_USE_MODEL=${COMPUTER_USE_MODEL}|BROWSER_WORKER_URL=${worker_url}|SCHEDULER_SA_EMAIL=${SCHEDULER_SA}|ASYNC_DISPATCH_MODE=${ASYNC_DISPATCH_MODE}|CLOUD_TASKS_QUEUE=${CLOUD_TASKS_QUEUE}|TASKS_SA_EMAIL=${TASKS_SA}|TASKS_ALLOW_INTERNAL_API_KEY=${tasks_key_flag}|TASKS_INCLUDE_API_KEY=${tasks_key_flag}"
   local opt_var opt_val
-  for opt_var in AGENT_ENGINE_ID FX_RATES_TO_USD OIDC_AUDIENCES PUBLIC_BASE_URL ALLOWED_MEDIA_HOSTS TWILIO_ACCOUNT_SID TWILIO_WHATSAPP_FROM TWILIO_VOICE_FROM VOICE_AGENT_URL GOOGLE_OAUTH_CLIENT_ID ASSISTANT_EMAIL IMESSAGE_API_URL PUSH_WEBHOOK_URL; do
+  for opt_var in AGENT_ENGINE_ID FX_RATES_TO_USD OIDC_AUDIENCES PUBLIC_BASE_URL EMAIL_VERIFIED_DOMAINS ALLOWED_MEDIA_HOSTS TWILIO_ACCOUNT_SID TWILIO_WHATSAPP_FROM TWILIO_VOICE_FROM VOICE_AGENT_URL GOOGLE_OAUTH_CLIENT_ID ASSISTANT_EMAIL IMESSAGE_API_URL PUSH_WEBHOOK_URL; do
     opt_val="${!opt_var:-}"
     if [ -n "$opt_val" ]; then
       core_env="${core_env}|${opt_var}=${opt_val}"
@@ -248,6 +291,7 @@ deploy_core() {
 
 # 4. Rollout Core & Browser Worker in skew-safe order
 grant_worker_bucket_access
+configure_cloud_tasks
 CORE_EXISTS=false
 WORKER_EXISTS=false
 if gcloud run services describe "$CORE_SVC" --region "$REGION" --project "$PROJECT" >/dev/null 2>&1; then
@@ -313,6 +357,14 @@ else
     --project "$PROJECT" \
     --member="serviceAccount:${SCHEDULER_SA}" \
     --role="roles/run.invoker" >/dev/null
+  if [ "$ASYNC_DISPATCH_MODE" = "cloud_tasks" ] && [ "$TASKS_SA" != "$SCHEDULER_SA" ]; then
+    echo "--> Granting roles/run.invoker on $CORE_SVC to $TASKS_SA..."
+    gcloud run services add-iam-policy-binding "$CORE_SVC" \
+      --region "$REGION" \
+      --project "$PROJECT" \
+      --member="serviceAccount:${TASKS_SA}" \
+      --role="roles/run.invoker" >/dev/null
+  fi
   SCHEDULER_API_KEY="$(gcloud secrets versions access latest --secret=internal-key --project "$PROJECT")"
   if gcloud scheduler jobs describe "$CORE_SVC-tick" --location "$REGION" --project "$PROJECT" >/dev/null 2>&1; then
     gcloud scheduler jobs update http "$CORE_SVC-tick" \

@@ -827,6 +827,77 @@ def claim_call_task(call_sid: str, terminal_status: str, *, task_id: str | None 
     return _claim_in_tx(db().transaction())
 
 
+# vendor threads (durable multi-user negotiation ownership mapping)
+def normalize_vendor_phone(phone: str) -> str:
+    """Normalize a vendor WhatsApp/SMS phone string, stripping whitespace and optional 'whatsapp:' prefix."""
+    if not isinstance(phone, str):
+        return ""
+    cleaned = phone.strip()
+    if cleaned.lower().startswith("whatsapp:"):
+        cleaned = cleaned[len("whatsapp:") :].strip()
+    return cleaned
+
+
+def vendor_phone_hash(phone: str) -> str:
+    """Return the SHA-256 hex digest of a normalized vendor phone number."""
+    cleaned = normalize_vendor_phone(phone)
+    if not cleaned:
+        raise ValueError("phone must be a non-empty string.")
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+
+
+def record_vendor_thread(user_id: str, phone: str, *, vendor_tag: str = "", sid: str = "") -> str:
+    """Atomically upsert a deterministic per-(phone, user) vendor_threads record."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("user_id must be a non-empty string.")
+    clean_uid = user_id.strip()
+    clean_phone = normalize_vendor_phone(phone)
+    if not clean_phone:
+        raise ValueError("phone must be a non-empty string.")
+    ph = hashlib.sha256(clean_phone.encode("utf-8")).hexdigest()
+    uh = hashlib.sha256(clean_uid.encode("utf-8")).hexdigest()[:16]
+    doc_id = f"{ph}_{uh}"
+    db().collection("vendor_threads").document(doc_id).set(
+        {
+            "user_id": clean_uid,
+            "phone": clean_phone,
+            "phone_hash": ph,
+            "vendor_tag": vendor_tag if isinstance(vendor_tag, str) else "",
+            "last_sid": sid if isinstance(sid, str) else "",
+            "updated_at": now(),
+        },
+        merge=True,
+    )
+    return doc_id
+
+
+def lookup_vendor_thread_owner(phone: str) -> str | None:
+    """Resolve the unique user owning an outbound vendor thread, failing closed (None) on ambiguity or error."""
+    clean_phone = normalize_vendor_phone(phone)
+    if not clean_phone:
+        return None
+    ph = hashlib.sha256(clean_phone.encode("utf-8")).hexdigest()
+    coll = db().collection("vendor_threads")
+    try:
+        docs = list(coll.where("phone_hash", "==", ph).order_by("updated_at", direction="DESCENDING").limit(2).stream())
+    except Exception:
+        try:
+            docs = list(coll.where("phone_hash", "==", ph).limit(2).stream())
+        except Exception:
+            log.warning("Failed to query vendor_threads; failing closed.", exc_info=True)
+            return None
+    owners: set[str] = set()
+    for d in docs:
+        uid = (d.to_dict() or {}).get("user_id")
+        if isinstance(uid, str) and uid.strip():
+            owners.add(uid.strip())
+    if len(owners) == 1 and len(docs) == 1:
+        return next(iter(owners))
+    if len(docs) > 1 or len(owners) > 1:
+        log.warning("Ambiguous vendor_threads match (%d docs, %d owners); failing closed.", len(docs), len(owners))
+    return None
+
+
 # misc
 def config() -> dict:
     d = db().collection("config").document("global").get()
@@ -883,7 +954,7 @@ def delete_user_data(user_id: str) -> dict:
 
     removed: dict[str, int] = {}
     refs_to_delete: list = []
-    for coll in ("memories", "standing_rules", "approvals", "receipts", "spend_daily", "tasks", "costs", "messages"):
+    for coll in ("memories", "standing_rules", "approvals", "receipts", "spend_daily", "tasks", "costs", "messages", "vendor_threads"):
         docs = list(client.collection(coll).where("user_id", "==", clean_uid).stream())
         removed[coll] = len(docs)
         refs_to_delete.extend(d.reference for d in docs)
