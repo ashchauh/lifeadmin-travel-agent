@@ -7,19 +7,23 @@ Handles, in code, before the model sees anything:
 Catches ADK's `adk_request_confirmation` events and turns them into approval messages showing the exact
 text or total.
 """
+import asyncio
 import base64
+import binascii
 import logging
 import os
-import uuid
+import urllib.parse
 from contextlib import nullcontext
+from typing import Literal
 
+import httpx
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService, VertexAiSessionService
 from google.genai import types
 
 from app.agents.root import root_agent
 from app.envelope import Channel, Inbound, Outbound
-from app.harness import approvals, guard, state
+from app.harness import approvals, guard, state, url_guard
 from app.harness import context as ctxmod
 from app.harness.approvals import ApprovalBlocked
 
@@ -34,8 +38,22 @@ runner = Runner(agent=root_agent, app_name=APP_NAME, session_service=session_ser
 
 PRICE_IN = float(os.environ.get("PRICE_PER_M_INPUT", "0.30"))
 PRICE_OUT = float(os.environ.get("PRICE_PER_M_OUTPUT", "2.50"))
-YES = {"yes", "y", "yep", "yeah", "ok", "okay", "do it", "go", "go ahead", "confirm", "book it", "pay it", "send it"}
-NO = {"no", "n", "nope", "skip", "don't", "dont", "cancel that", "stop that"}
+YES = frozenset({"yes", "approve", "confirm"})
+NO = frozenset({"no", "decline", "cancel", "skip"})
+
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENT_B64_LEN = 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3)
+DEFAULT_ALLOWED_MEDIA_HOSTS = frozenset({"api.twilio.com", "media.twiliocdn.com"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_MEDIA_REDIRECTS = 3
+
+
+class _AttachmentRejected(Exception):
+    """Sanitized attachment rejection with a fixed user/LLM-safe reason category."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(detail or reason)
+        self.reason = reason
 
 WELCOME = ("Hi. I'm the assistant that gets errands done: doctors, bills, bookings, vendors, forms, subscriptions. "
            "Text me what you're putting off, or send a photo of a notice.\n\nI research freely, but I never spend money, "
@@ -43,8 +61,56 @@ WELCOME = ("Hi. I'm the assistant that gets errands done: doctors, bills, bookin
            "and what I learn to do this; text DELETE any time to remove it all. Reply AGREE to start.")
 
 
-def _reply(inb: Inbound, text: str, kind="reply", approval_id=None) -> Outbound:
+def _reply(
+    inb: Inbound,
+    text: str,
+    kind: Literal["reply", "approval_request", "receipt", "nudge"] = "reply",
+    approval_id: str | None = None,
+    user: dict | None = None,
+) -> Outbound:
+    if not inb.sender_verified:
+        if user is None:
+            raise RuntimeError("user is required when routing a reply for an unverified sender.")
+        chan, addr = _preferred_channel(user)
+        return Outbound(user_id=inb.user_id, channel=chan, channel_address=addr, text=text, kind=kind, approval_id=approval_id)
     return Outbound(user_id=inb.user_id, channel=inb.channel, channel_address=inb.channel_address, text=text, kind=kind, approval_id=approval_id)
+
+
+def _finalize_approval(
+    user_id: str,
+    aid: str,
+    is_approve: bool,
+    tracker: approvals.TurnTracker | None,
+) -> None:
+    """Transition an in-flight approval to its terminal (or rolled-back pending) state without masking turn errors."""
+    if is_approve:
+        from_status = "resolving"
+        if (
+            tracker is not None
+            and tracker.turn_completed.is_set()
+            and not tracker.failed.is_set()
+            and not tracker.blocked.is_set()
+        ):
+            to_status = "approved"
+        elif tracker is None or not tracker.started.is_set():
+            to_status = "pending"
+        else:
+            to_status = "approved_uncertain"
+    else:
+        from_status = "declining"
+        if (
+            tracker is not None
+            and tracker.turn_completed.is_set()
+            and not tracker.failed.is_set()
+            and not tracker.blocked.is_set()
+        ):
+            to_status = "declined"
+        else:
+            to_status = "pending"
+    try:
+        state.resolve_approval_atomic(user_id, aid, (from_status,), to_status, check_expiry=False)
+    except Exception:
+        log.exception("Failed to finalize approval %s (%s -> %s) for user %s", aid, from_status, to_status, user_id)
 
 
 async def handle(inb: Inbound) -> list[Outbound]:
@@ -58,40 +124,79 @@ async def handle(inb: Inbound) -> list[Outbound]:
 
 async def _handle_user(inb: Inbound, user: dict) -> list[Outbound]:
     state.log_message(inb.user_id, "in", inb.text, inb.channel)
-    word = inb.text.lower().strip(" .!")
 
-    # ---- code-level commands
+    # Check consent and pause status BEFORE branching on sender_verified so unverified
+    # vendor replies can never trigger WELCOME, commands, or turns on inactive accounts.
+    if not inb.sender_verified:
+        if not user.get("consented") or user.get("admin_paused") or user.get("paused"):
+            return []
+        return await _run(inb, user, await _user_content(inb))
+
+    word = inb.text.lower().strip(" .!")
+    tokens = inb.text.strip().split()
+
+    # ---- code-level commands (verified user only)
     if not user.get("consented"):
         if word == "agree":
             state.update_user(inb.user_id, consented=True, consented_at=state.now())
-            return [_reply(inb, "Great. What's the first thing? It also helps to tell me your name, home address and insurance so I can save them.")]
-        return [_reply(inb, WELCOME)]
+            return [_reply(inb, "Great. What's the first thing? It also helps to tell me your name, home address and insurance so I can save them.", user=user)]
+        return [_reply(inb, WELCOME, user=user)]
     if word == "delete":
         removed = state.delete_user_data(inb.user_id)
-        return [_reply(inb, f"Done. Removed {sum(removed.values())} records across profile, memories, tasks, approvals and receipts. Text again to restart.")]
+        return [_reply(inb, f"Done. Removed {sum(removed.values())} records across profile, memories, tasks, approvals and receipts. Text again to restart.", user=user)]
+    if user.get("admin_paused"):
+        return [_reply(inb, "Your account has been paused by an administrator. Contact support to resume.", user=user)]
     if word == "stop":
-        state.update_user(inb.user_id, paused=True); return [_reply(inb, "Paused. Text RESUME to continue.")]
+        state.update_user(inb.user_id, paused=True)
+        return [_reply(inb, "Paused. Text RESUME to continue.", user=user)]
     if word == "resume":
-        state.update_user(inb.user_id, paused=False); return [_reply(inb, "Back on. What do you need?")]
+        state.update_user(inb.user_id, paused=False)
+        return [_reply(inb, "Back on. What do you need?", user=user)]
     if user.get("paused"):
-        return [_reply(inb, "I'm paused. Text RESUME to continue.")]
+        return [_reply(inb, "I'm paused. Text RESUME to continue.", user=user)]
 
-    # ---- approval replies resume the paused tool
-    pending = state.pending_approval(inb.user_id)
-    new_message = None
-    if pending and word in YES:
-        state.resolve_approval(pending["id"], "approved")
-        new_message = _confirmation_content(pending["request_id"], True)
-    elif pending and word in NO:
-        tracker = approvals.get_turn_tracker()
-        if tracker is not None:
-            tracker.declining.set()
-        state.resolve_approval(pending["id"], "declined")
-        new_message = _confirmation_content(pending["request_id"], False)
-    if new_message is None:
-        new_message = _user_content(inb)
+    # ---- explicit approval replies: require YES <id> or NO <id>
+    if len(tokens) == 2:
+        cmd = tokens[0].lower().strip(" .!?")
+        aid = tokens[1].strip(" .!?")
+        if aid and (cmd in YES or cmd in NO):
+            is_approve = cmd in YES
+            claim_status = "resolving" if is_approve else "declining"
+            status_code, doc = state.resolve_approval_atomic(
+                inb.user_id,
+                aid,
+                ("pending",),
+                claim_status,
+                check_expiry=True,
+            )
+            if status_code == "ok" and doc:
+                tracker = approvals.get_turn_tracker()
+                try:
+                    if not is_approve and tracker is not None:
+                        tracker.declining.set()
+                    req_id = doc.get("request_id")
+                    if not isinstance(req_id, str) or not req_id:
+                        return [_reply(inb, f"Approval {aid} is missing its confirmation request ID.", user=user)]
+                    new_message = _confirmation_content(req_id, is_approve)
+                    return await _run(inb, user, new_message)
+                finally:
+                    _finalize_approval(inb.user_id, aid, is_approve, tracker)
+            if status_code == "expired":
+                return [_reply(inb, f"Approval {aid} has expired. Ask me again if you still want to proceed.", user=user)]
+            if status_code == "conflict":
+                return [_reply(inb, f"Approval {aid} is already being processed or resolved.", user=user)]
+            pending = state.pending_approval(inb.user_id)
+            if pending:
+                pid = pending["id"]
+                return [_reply(inb, f"No pending approval found with ID {aid}. Reply YES {pid} to approve or NO {pid} to skip.", user=user)]
 
-    return await _run(inb, user, new_message)
+    if word in YES or word in NO:
+        pending = state.pending_approval(inb.user_id)
+        if pending:
+            pid = pending["id"]
+            return [_reply(inb, f"Please include the approval ID: reply YES {pid} to approve or NO {pid} to skip.", user=user)]
+
+    return await _run(inb, user, await _user_content(inb))
 
 
 def _confirmation_content(request_id: str, confirmed: bool) -> types.Content:
@@ -99,7 +204,82 @@ def _confirmation_content(request_id: str, confirmed: bool) -> types.Content:
         name=CONFIRM_FN, id=request_id, response={"confirmed": confirmed}))])
 
 
-def _user_content(inb: Inbound) -> types.Content:
+def _allowed_media_hosts() -> frozenset[str]:
+    raw = os.environ.get("ALLOWED_MEDIA_HOSTS", "").strip()
+    if not raw:
+        return DEFAULT_ALLOWED_MEDIA_HOSTS
+    hosts = {h.strip().rstrip(".").lower() for h in raw.split(",") if h.strip()}
+    return frozenset(hosts) if hosts else DEFAULT_ALLOWED_MEDIA_HOSTS
+
+
+async def _fetch_attachment_bytes(url: str) -> bytes:
+    """Fetch an allowlisted HTTPS attachment URL with manual redirect checks and a 10 MiB streaming cap."""
+    allowed_hosts = _allowed_media_hosts()
+    current_url = url
+    tw_sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    tw_tok = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+
+    async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+        for _hop in range(_MAX_MEDIA_REDIRECTS + 1):
+            # 1. Syntax & literal-IP validation BEFORE any DNS lookup or network I/O.
+            try:
+                current_url = url_guard.validate_public_http_url(current_url, resolve_dns=False)
+            except ValueError as exc:
+                raise _AttachmentRejected("invalid URL", str(exc)) from exc
+
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            if scheme != "https":
+                raise _AttachmentRejected("unsupported scheme", f"non-https scheme {scheme!r}")
+            host = (parsed.hostname or "").rstrip(".").lower()
+            if host not in allowed_hosts:
+                raise _AttachmentRejected("host not allowed", f"host {host!r} not in allowlist")
+
+            # 2. Resolve DNS only for HTTPS URLs whose host is explicitly allowlisted.
+            try:
+                current_url = await asyncio.to_thread(url_guard.validate_public_http_url, current_url, resolve_dns=True)
+            except ValueError as exc:
+                raise _AttachmentRejected("private or non-public address", str(exc)) from exc
+
+            hop_auth = (
+                (tw_sid, tw_tok)
+                if (host == "api.twilio.com" and parsed.port in (None, 443) and tw_sid and tw_tok)
+                else None
+            )
+            async with client.stream(
+                "GET",
+                current_url,
+                auth=hop_auth,
+                headers={"Accept-Encoding": "identity"},
+            ) as resp:
+                if resp.status_code in _REDIRECT_STATUSES:
+                    location = resp.headers.get("location")
+                    if not isinstance(location, str) or not location.strip():
+                        raise _AttachmentRejected("invalid redirect", "redirect missing Location header")
+                    current_url = urllib.parse.urljoin(current_url, location.strip())
+                    continue
+                if not (200 <= resp.status_code < 300):
+                    raise _AttachmentRejected("upstream error", f"upstream returned HTTP {resp.status_code}")
+
+                raw_cl = resp.headers.get("content-length")
+                if raw_cl is not None:
+                    try:
+                        parsed_cl = int(raw_cl.strip())
+                    except ValueError:
+                        parsed_cl = None
+                    if parsed_cl is not None and parsed_cl > MAX_ATTACHMENT_BYTES:
+                        raise _AttachmentRejected("exceeds 10 MiB limit", f"content-length {parsed_cl}")
+
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(buf) + len(chunk) > MAX_ATTACHMENT_BYTES:
+                        raise _AttachmentRejected("exceeds 10 MiB limit", "stream exceeded 10 MiB")
+                    buf.extend(chunk)
+                return bytes(buf)
+        raise _AttachmentRejected("too many redirects", "exceeded max media redirects")
+
+
+async def _user_content(inb: Inbound) -> types.Content:
     parts = []
     text = inb.text
     if not inb.sender_verified:
@@ -107,10 +287,38 @@ def _user_content(inb: Inbound) -> types.Content:
     if text:
         parts.append(types.Part(text=text))
     for a in inb.attachments:
-        if a.data_b64:
-            parts.append(types.Part(inline_data=types.Blob(mime_type=a.mime_type, data=base64.b64decode(a.data_b64))))
+        if a.data_b64 is not None and (a.data_b64 != "" or not a.url):
+            if not isinstance(a.data_b64, str) or len(a.data_b64) > MAX_ATTACHMENT_B64_LEN:
+                log.warning("Rejected oversized base64 attachment for user %s", inb.user_id)
+                parts.append(types.Part(text="[attachment rejected: exceeds 10 MiB limit]"))
+                continue
+            if not a.data_b64:
+                log.warning("Rejected empty base64 attachment for user %s", inb.user_id)
+                parts.append(types.Part(text="[attachment rejected: empty base64]"))
+                continue
+            try:
+                raw = base64.b64decode(a.data_b64, validate=True)
+            except (binascii.Error, ValueError):
+                log.warning("Rejected invalid base64 attachment for user %s", inb.user_id)
+                parts.append(types.Part(text="[attachment rejected: invalid base64]"))
+                continue
+            if len(raw) > MAX_ATTACHMENT_BYTES:
+                log.warning("Rejected oversized decoded attachment for user %s", inb.user_id)
+                parts.append(types.Part(text="[attachment rejected: exceeds 10 MiB limit]"))
+                continue
+            parts.append(types.Part(inline_data=types.Blob(mime_type=a.mime_type, data=raw)))
         elif a.url:
-            parts.append(types.Part(file_data=types.FileData(mime_type=a.mime_type, file_uri=a.url)))
+            try:
+                raw = await _fetch_attachment_bytes(a.url)
+            except _AttachmentRejected as exc:
+                log.warning("Rejected URL attachment for user %s: %s", inb.user_id, exc)
+                parts.append(types.Part(text=f"[attachment rejected: {exc.reason}]"))
+                continue
+            except Exception as exc:
+                log.warning("Failed to fetch URL attachment for user %s: %s", inb.user_id, exc)
+                parts.append(types.Part(text="[attachment rejected: fetch failed]"))
+                continue
+            parts.append(types.Part(inline_data=types.Blob(mime_type=a.mime_type, data=raw)))
     if not parts:
         parts.append(types.Part(text="(empty message)"))
     return types.Content(role="user", parts=parts)
@@ -168,6 +376,7 @@ async def _run_with_tracker(
                             approvals.describe_for_user(tool_name, safe_args, approval_id=aid, hint=hint),
                             kind="approval_request",
                             approval_id=aid,
+                            user=user,
                         )
                     )
                 else:
@@ -177,24 +386,24 @@ async def _run_with_tracker(
         tracker.turn_completed.set()
     except ApprovalBlocked as e:
         tracker.blocked.set()
-        outs.append(_reply(inb, str(e)))
+        outs.append(_reply(inb, str(e), user=user))
     except Exception:
         tracker.failed.set()
         log.exception("turn failed for %s", inb.user_id)
         if tracker.started.is_set():
-            outs.append(_reply(inb, "Something broke on my side after starting an action. Do not retry until you verify your receipts/account to avoid duplicates."))
+            outs.append(_reply(inb, "Something broke on my side after starting an action. Do not retry until you verify your receipts/account to avoid duplicates.", user=user))
         else:
-            outs.append(_reply(inb, "Something broke on my side. Nothing was sent or paid. Want me to try again?"))
+            outs.append(_reply(inb, "Something broke on my side. Nothing was sent or paid. Want me to try again?", user=user))
     finally:
         state.log_cost(inb.user_id, session_id, in_tok, out_tok, tool_calls, (in_tok * PRICE_IN + out_tok * PRICE_OUT) / 1e6, last_agent)
 
     text = "\n".join(t for t in texts if t).strip()
     if text and not any(o.kind == "approval_request" and text in o.text for o in outs):
-        outs.insert(0, _reply(inb, text))
+        outs.insert(0, _reply(inb, text, user=user))
     if not outs:
-        outs.append(_reply(inb, "Got it. Working on it; I'll come back to you."))
+        outs.append(_reply(inb, "Got it. Working on it; I'll come back to you.", user=user))
     for o in outs:
-        state.log_message(inb.user_id, "out", o.text, inb.channel)
+        state.log_message(inb.user_id, "out", o.text, o.channel)
     return outs
 
 
@@ -202,14 +411,15 @@ async def run_scheduled(task: dict) -> list[Outbound]:
     """Wake the agent for a due hold or watch. Sent as a synthetic message on the user's preferred channel."""
     user = state.get_user(task["user_id"])
     if not user:
-        state.close_task(task["id"], "orphaned"); return []
+        state.close_task(task["id"], "orphaned")
+        return []
     chan, addr = _preferred_channel(user)
     prefix = "WATCH DUE" if task["kind"] == "watch" else "HOLD DUE"
     inb = Inbound(user_id=user["user_id"], channel=chan, channel_address=addr,
                   text=f"{prefix} [{task['id']}]: {task['description']}. Payload: {task.get('payload')}. "
                        f"Check it now; act only if a standing rule covers it, otherwise ask the user; close the task when finished.")
     with approvals.turn_tracker_scope():
-        outs = await _run(inb, user, _user_content(inb))
+        outs = await _run(inb, user, await _user_content(inb))
         state.bump_task(task["id"], task.get("interval_min"))
         return outs
 

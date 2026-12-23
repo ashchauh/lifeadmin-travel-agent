@@ -1,4 +1,11 @@
+from types import SimpleNamespace as NS
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main
 from app.channels import adapters
+from app.harness import approvals, state
 
 
 def test_whatsapp_user_message(monkeypatch):
@@ -18,3 +25,124 @@ def test_email_parse(monkeypatch):
     monkeypatch.setattr(adapters, "_resolve_user", lambda c, a: "u1" if a == "sam@x.com" else None)
     i = adapters.Email.parse({"from": "Sam <Sam@X.com>", "subject": "DMV", "text": "pls handle", "attachments": [{"type": "application/pdf", "content": "QUJD"}]})
     assert i.user_id == "u1" and i.text.startswith("DMV") and i.attachments[0].mime_type == "application/pdf"
+
+
+def test_adapters_num_media_web_channel_empty_addr_ambiguous_vendor_and_400(monkeypatch):
+    # 1. Invalid NumMedia raises ValueError and returns HTTP 400 in main.py.
+    for bad_num in ("999", "-1", "abc", True, 1.5):
+        with pytest.raises(ValueError):
+            adapters.WhatsApp.parse({"From": "whatsapp:+1555", "NumMedia": bad_num})
+
+    client = TestClient(main.app)
+    for bad_form_num in ("999", "-1", "abc"):
+        resp = client.post("/webhook/whatsapp", data={"From": "whatsapp:+1555", "NumMedia": bad_form_num})
+        assert resp.status_code == 400
+
+    # 2. Invalid Web.parse channel/attachments (including unhashable list/dict and >10 attachments)
+    # raise ValueError and return HTTP 400 in main.py.
+    for bad_payload in (
+        {"channel": "whatsapp", "text": "hi"},
+        {"channel": "email", "text": "hi"},
+        {"channel": None, "text": "hi"},
+        {"channel": ["web"], "text": "hi"},
+        {"channel": {}, "text": "hi"},
+        {"channel": "web", "attachments": "not-a-list"},
+        {"channel": "web", "attachments": [{"mime_type": "image/png", "data_b64": "aGk="}] * 11},
+        {"channel": "web", "text": 123},
+    ):
+        with pytest.raises(ValueError):
+            adapters.Web.parse(bad_payload, "u1")
+
+    monkeypatch.setattr(main, "API_KEY", "")
+    for bad_json in (
+        {"channel": "whatsapp", "text": "hi"},
+        {"channel": ["web"], "text": "hi"},
+        {"channel": {}, "text": "hi"},
+    ):
+        resp_web = client.post("/api/message", headers={"X-User-Id": "u1"}, json=bad_json)
+        assert resp_web.status_code == 400
+
+    # 3. Empty/whitespace address returns None without calling Firestore or _owner_of_vendor_thread.
+    db_called = False
+    vendor_called = False
+
+    def fail_find(*_a, **_k):
+        nonlocal db_called
+        db_called = True
+        return {"user_id": "u1"}
+
+    def fail_vendor(*_a, **_k):
+        nonlocal vendor_called
+        vendor_called = True
+        return "u1"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(adapters.state, "find_user_by_address", fail_find)
+        mp.setattr(adapters, "_owner_of_vendor_thread", fail_vendor)
+        assert adapters._resolve_user("email", "   ") is None
+        assert adapters.WhatsApp.parse({"From": "whatsapp:   ", "Body": "hi", "NumMedia": "0"}) is None
+    assert db_called is False and vendor_called is False
+
+    # 4. _owner_of_vendor_thread scans up to 20 latest receipts, handles fallback query and errors fail-closed,
+    # and returns None when >1 distinct owners exist.
+    receipt_rows: list[dict] = []
+    fail_order_by = {"fail": False}
+    fail_all = {"fail": False}
+
+    class _Query:
+        def __init__(self, rows):
+            self._rows = list(rows)
+
+        def where(self, field, op, val):
+            assert op == "=="
+            return _Query([r for r in self._rows if r.get(field) == val])
+
+        def order_by(self, field, direction="ASCENDING"):
+            if fail_order_by["fail"]:
+                raise RuntimeError("index building")
+            return _Query(sorted(self._rows, key=lambda r: str(r.get(field) or ""), reverse=(direction == "DESCENDING")))
+
+        def limit(self, n):
+            return _Query(self._rows[:n])
+
+        def stream(self):
+            if fail_all["fail"]:
+                raise RuntimeError("firestore down")
+            return [NS(to_dict=lambda r=r: dict(r)) for r in self._rows]
+
+    class _ReceiptsDb:
+        def collection(self, name):
+            assert name == "receipts"
+            return _Query(receipt_rows)
+
+    monkeypatch.setattr(state, "db", lambda: _ReceiptsDb())
+
+    receipt_rows[:] = [
+        {"kind": "whatsapp_sent", "to": "+91999", "user_id": " u1 ", "at": "2026-12-23T10:00:00Z"},
+        {"kind": "whatsapp_sent", "to": "+91999", "user_id": "u1", "at": None},
+    ]
+    assert adapters._owner_of_vendor_thread("+91999") == "u1"
+
+    # Fallback query path (when order_by raises) still sorts safely with None "at" and strips uid.
+    fail_order_by["fail"] = True
+    assert adapters._owner_of_vendor_thread("+91999") == "u1"
+
+    # Ambiguous multi-user thread returns None.
+    receipt_rows.append({"kind": "whatsapp_sent", "to": "+91999", "user_id": "u2", "at": "2026-12-23T10:10:00Z"})
+    assert adapters._owner_of_vendor_thread("+91999") is None
+
+    # Total Firestore failure fails closed to None.
+    receipt_rows[:] = [{"kind": "whatsapp_sent", "to": "+91999", "user_id": "u1", "at": "2026-12-23T10:00:00Z"}]
+    fail_all["fail"] = True
+    assert adapters._owner_of_vendor_thread("+91999") is None
+
+    # 5. describe_for_user and _describe_computer_action both render YES <id> / NO <id>.
+    normal_with_id = approvals.describe_for_user("send_whatsapp", {"summary": "Text vendor", "recipient": "+91999"}, approval_id="ap42")
+    assert "Reply YES ap42 to approve or NO ap42 to skip." in normal_with_id
+    normal_no_id = approvals.describe_for_user("send_whatsapp", {"summary": "Text vendor", "recipient": "+91999"})
+    assert "Reply YES <id> to approve or NO <id> to skip." in normal_no_id
+
+    comp_with_id = approvals.describe_for_user("click_at", {"x": 10, "y": 20}, approval_id="ap99")
+    assert "Reply YES ap99 to continue or NO ap99 to stop here." in comp_with_id
+    comp_no_id = approvals.describe_for_user("click_at", {"x": 10, "y": 20})
+    assert "Reply YES <id> to continue or NO <id> to stop here." in comp_no_id

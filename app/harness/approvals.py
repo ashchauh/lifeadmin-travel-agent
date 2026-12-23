@@ -539,7 +539,8 @@ def describe_for_user(
         lines.append(f"Max amount: {safe_args['max_amount']} USD")
     if safe_args.get("text") is not None:
         lines.append("Message, exactly as it will be sent:\n" + str(safe_args["text"]))
-    lines.append("Reply YES to approve or NO to skip.")
+    id_part = approval_id if approval_id else "<id>"
+    lines.append(f"Reply YES {id_part} to approve or NO {id_part} to skip.")
     return "\n".join(lines)
 
 
@@ -614,5 +615,8 @@ def _describe_computer_action(
         lines.append(f"Why this needs approval: {explanation}")
     if hint and hint != explanation:
         lines.append(f"Note: {hint}")
-    lines.append("This looks like a checkout, payment, or final submission step. Reply YES to continue or NO to stop here.")
+    id_part = approval_id if approval_id else "<id>"
+    lines.append(
+        f"This looks like a checkout, payment, or final submission step. Reply YES {id_part} to continue or NO {id_part} to stop here."
+    )
     return "\n".join(lines)

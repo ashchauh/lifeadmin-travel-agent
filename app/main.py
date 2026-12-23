@@ -24,7 +24,10 @@ async def _process(inb: Inbound) -> None:
 
 @app.post("/webhook/whatsapp")
 async def whatsapp(request: Request, bg: BackgroundTasks):
-    inb = adapters.WhatsApp.parse(dict(await request.form()))
+    try:
+        inb = adapters.WhatsApp.parse(dict(await request.form()))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if inb:
         bg.add_task(_process, inb)
     return Response(content="<Response></Response>", media_type="application/xml")
@@ -56,7 +59,10 @@ async def api_message(request: Request, x_user_id: str = Header(...), x_api_key:
     """Web and mobile apps. Synchronous: returns the replies in the response body."""
     if API_KEY and x_api_key != API_KEY:
         raise HTTPException(401)
-    inb = adapters.Web.parse(await request.json(), x_user_id)
+    try:
+        inb = adapters.Web.parse(await request.json(), x_user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     outs = await core.handle(inb)
     return {"replies": [o.model_dump() for o in outs]}
 

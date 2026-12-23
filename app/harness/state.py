@@ -1,6 +1,8 @@
 """All Firestore access, lazily connected."""
 import os
+import re
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -149,6 +151,67 @@ def pending_approval(user_id: str) -> dict | None:
 
 def resolve_approval(aid: str, status: str) -> None:
     db().collection("approvals").document(aid).update({"status": status, "resolved_at": now()})
+
+
+_APPROVAL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def resolve_approval_atomic(
+    user_id: str,
+    aid: str,
+    from_statuses: Iterable[str],
+    to_status: str,
+    *,
+    check_expiry: bool = True,
+    ttl_minutes: int = 30,
+) -> tuple[str, dict | None]:
+    """Transactionally validate approval ownership, status, and optional expiry before transitioning."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        return "not_found", None
+    if (
+        not isinstance(aid, str)
+        or not _APPROVAL_ID_RE.fullmatch(aid)
+        or (aid.startswith("__") and aid.endswith("__"))
+    ):
+        return "not_found", None
+    allowed_from = frozenset(from_statuses)
+    ref = db().collection("approvals").document(aid)
+
+    @firestore.transactional
+    def _resolve(tx) -> tuple[str, dict | None]:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return "not_found", None
+        doc = snap.to_dict() or {}
+        if doc.get("user_id") != user_id:
+            return "not_found", None
+        if check_expiry and doc.get("status") == "expired":
+            return "expired", {**doc, "id": doc.get("id", aid)}
+        if doc.get("status") not in allowed_from:
+            return "conflict", {**doc, "id": doc.get("id", aid)}
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        if check_expiry:
+            raw_at = doc.get("at")
+            expired = True
+            if isinstance(raw_at, str) and raw_at:
+                try:
+                    created_dt = datetime.fromisoformat(raw_at)
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=UTC)
+                    expired = created_dt < now_dt - timedelta(minutes=ttl_minutes)
+                except ValueError:
+                    expired = True
+            if expired:
+                tx.update(ref, {"status": "expired", "resolved_at": now_iso})
+                return "expired", {**doc, "id": doc.get("id", aid), "status": "expired", "resolved_at": now_iso}
+        upd: dict = {"status": to_status, "updated_at": now_iso}
+        if to_status in ("approved", "declined", "expired", "approved_uncertain"):
+            upd["resolved_at"] = now_iso
+        tx.update(ref, upd)
+        return "ok", {**doc, "id": doc.get("id", aid), **upd}
+
+    return _resolve(db().transaction())
 
 
 # receipts / spend

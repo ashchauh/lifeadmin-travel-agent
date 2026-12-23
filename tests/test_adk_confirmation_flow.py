@@ -82,6 +82,8 @@ def harness(monkeypatch):
         spent=Decimal(0),
         rules=[],
         pending=None,
+        approval_docs={},
+        approval_transitions=[],
         spend_ops=spend_ops,
     )
     for mod in (approvals.state, core.state):
@@ -113,10 +115,26 @@ def harness(monkeypatch):
     monkeypatch.setattr(core.state, "pending_approval", lambda _u: f.pending)
     monkeypatch.setattr(core.state, "resolve_approval", lambda _a, _s: None)
 
+    def resolve_approval_atomic(user_id, aid, from_statuses, to_status, *, check_expiry=True, ttl_minutes=30):
+        del check_expiry, ttl_minutes
+        doc = f.approval_docs.get(aid)
+        if not doc or doc.get("user_id") != user_id:
+            return "not_found", None
+        if doc.get("status") not in set(from_statuses):
+            return "conflict", dict(doc)
+        doc["status"] = to_status
+        f.approval_transitions.append((aid, tuple(from_statuses), to_status))
+        return "ok", dict(doc)
+
+    monkeypatch.setattr(core.state, "resolve_approval_atomic", resolve_approval_atomic)
+
     def create_approval(user_id, session_id, request_id, tool, args, summary):
-        del user_id, session_id, summary
-        approvals_created.append({"request_id": request_id, "tool": tool, "args": args})
-        return "ap1"
+        del session_id, summary
+        aid = f"ap{len(approvals_created) + 1}"
+        approvals_created.append({"id": aid, "request_id": request_id, "tool": tool, "args": args})
+        f.approval_docs[aid] = {"id": aid, "user_id": user_id, "request_id": request_id, "status": "pending"}
+        f.pending = f.approval_docs[aid]
+        return aid
 
     monkeypatch.setattr(core.state, "create_approval", create_approval)
 
@@ -139,11 +157,11 @@ def test_gated_tool_pauses_then_runs_after_yes(harness):
     assert req and "Approval ID: ap1" in req[0].text and "Total: 12.5 USD" in req[0].text and "Pay MassDOT toll 4471" in req[0].text
     assert harness.approvals[0]["tool"] == "pay_toll"
 
-    # 2. YES resumes the exact paused call, reserves then commits spend once
-    harness.pending = {"id": "ap1", "request_id": harness.approvals[0]["request_id"]}
-    outs2 = asyncio.run(core.handle(Inbound(user_id="u1", channel="web", channel_address="u1", text="yes")))
+    # 2. YES <id> resumes the exact paused call, reserves then commits spend once
+    outs2 = asyncio.run(core.handle(Inbound(user_id="u1", channel="web", channel_address="u1", text="yes ap1")))
     assert CALLS == [12.5]
     assert [op[0] for op in harness.spend_ops] == ["reserve", "commit"]
+    assert harness.approval_docs["ap1"]["status"] == "approved"
     assert any("TX-1" in o.text for o in outs2)
 
 
@@ -163,27 +181,25 @@ def test_no_decline_succeeds_under_kill_switch_in_runner_and_wrapper_rechecks(ha
     assert any(o.kind == "approval_request" for o in outs)
     assert CALLS == []
     assert harness.approvals and harness.approvals[0]["tool"] == "pay_toll"
-    req_id = harness.approvals[0]["request_id"]
 
     # Turn on kill_switch after pause, then resume with confirmed=False via Runner with tracker.declining set
     harness.cfg["kill_switch"] = True
-    harness.pending = {"id": "ap1", "request_id": req_id}
-    outs_no = asyncio.run(core.handle(Inbound(user_id="u1", channel="web", channel_address="u1", text="no")))
+    outs_no = asyncio.run(core.handle(Inbound(user_id="u1", channel="web", channel_address="u1", text="no ap1")))
     assert CALLS == []
     assert harness.spend_ops == []
+    assert harness.approval_docs["ap1"]["status"] == "declined"
     assert any("Skipped" in o.text for o in outs_no)
     assert not any("paused right now" in o.text.lower() for o in outs_no)
 
     # Now pause a fresh session, flip kill_switch=True, and resume with confirmed=True -> must block with ApprovalBlocked
     harness.cfg["kill_switch"] = False
     harness.user["session_id"] = "s4"
-    harness.approvals.clear()
     asyncio.run(core.handle(Inbound(user_id="u1", channel="web", channel_address="u1", text="pay this toll")))
-    req_id_2 = harness.approvals[0]["request_id"]
+    aid_2 = harness.approvals[-1]["id"]
     harness.cfg["kill_switch"] = True
-    harness.pending = {"id": "ap1", "request_id": req_id_2}
-    outs_yes = asyncio.run(core.handle(Inbound(user_id="u1", channel="web", channel_address="u1", text="yes")))
+    outs_yes = asyncio.run(core.handle(Inbound(user_id="u1", channel="web", channel_address="u1", text=f"yes {aid_2}")))
     assert CALLS == []
+    assert harness.approval_docs[aid_2]["status"] == "pending"
     assert any("paused" in o.text.lower() for o in outs_yes)
 
     # Also verify wrapper directly blocks if invoked under kill_switch without going through needs_confirmation
