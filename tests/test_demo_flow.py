@@ -92,6 +92,11 @@ def demo(monkeypatch):
     monkeypatch.setattr(core.state, "resolve_approval", lambda a, s: None)
     monkeypatch.setattr(core.state, "config", lambda: {"kill_switch": False})
     monkeypatch.setattr(core.state, "spent_today", lambda u: 0.0)
+    monkeypatch.setattr(core.state, "get_daily_spend_usd", lambda u: 0.0)
+    monkeypatch.setattr(core.state, "standing_rules", lambda u: [])
+    monkeypatch.setattr(core.state, "reserve_spend", lambda *a, **k: True)
+    monkeypatch.setattr(core.state, "commit_spend", lambda *a, **k: True)
+    monkeypatch.setattr(core.state, "release_spend", lambda *a, **k: True)
 
     def create_approval(user_id, session_id, request_id, tool, args, summary):
         f.approvals.append({"request_id": request_id, "tool": tool, "args": args}); return "ap1"

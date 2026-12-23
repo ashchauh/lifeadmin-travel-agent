@@ -83,6 +83,9 @@ async def _handle_user(inb: Inbound, user: dict) -> list[Outbound]:
         state.resolve_approval(pending["id"], "approved")
         new_message = _confirmation_content(pending["request_id"], True)
     elif pending and word in NO:
+        tracker = approvals.get_turn_tracker()
+        if tracker is not None:
+            tracker.declining.set()
         state.resolve_approval(pending["id"], "declined")
         new_message = _confirmation_content(pending["request_id"], False)
     if new_message is None:
@@ -143,11 +146,30 @@ async def _run_with_tracker(
                 out_tok += ev.usage_metadata.candidates_token_count or 0
             for fc in ev.get_function_calls():
                 if fc.name == CONFIRM_FN:
-                    orig = (fc.args or {}).get("originalFunctionCall") or {}
-                    aid = state.create_approval(inb.user_id, session_id, fc.id or "", orig.get("name", ""), orig.get("args", {}),
-                                                (orig.get("args") or {}).get("summary", ""))
-                    outs.append(_reply(inb, approvals.describe_for_user(orig.get("name", ""), orig.get("args") or {}),
-                                       kind="approval_request", approval_id=aid))
+                    fc_args = fc.args if isinstance(fc.args, dict) else {}
+                    orig = fc_args.get("originalFunctionCall")
+                    orig = orig if isinstance(orig, dict) else {}
+                    tool_name = str(orig.get("name") or "")
+                    orig_args = orig.get("args") if isinstance(orig.get("args"), dict) else {}
+                    safe_args = approvals.redact_sensitive_args(tool_name, orig_args)
+                    tool_conf = fc_args.get("toolConfirmation")
+                    hint = tool_conf.get("hint") if isinstance(tool_conf, dict) else None
+                    aid = state.create_approval(
+                        inb.user_id,
+                        session_id,
+                        fc.id or "",
+                        tool_name,
+                        safe_args,
+                        str(safe_args.get("summary") or ""),
+                    )
+                    outs.append(
+                        _reply(
+                            inb,
+                            approvals.describe_for_user(tool_name, safe_args, approval_id=aid, hint=hint),
+                            kind="approval_request",
+                            approval_id=aid,
+                        )
+                    )
                 else:
                     tool_calls += 1
             if ev.is_final_response() and ev.content and ev.content.parts:
