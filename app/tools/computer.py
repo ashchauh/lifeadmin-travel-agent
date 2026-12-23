@@ -260,6 +260,8 @@ def evaluate_computer_gate(
     try:
         check_webnav_policy(tool_context.state.get("user_id"))
     except ApprovalBlocked as exc:
+        if tracker is not None:
+            tracker.blocked.set()
         return {"error": str(exc)}
 
     if tool_name in non_computer_tools:

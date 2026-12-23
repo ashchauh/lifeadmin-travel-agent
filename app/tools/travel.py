@@ -294,6 +294,14 @@ def search_flights(origin: str, destination: str, depart_date: str = "", return_
 
 
 
+def _safe_write_receipt(uid: str, kind: str, detail: dict) -> None:
+    """Persist receipt telemetry without turning Firestore errors into a post-charge spend release."""
+    try:
+        state.write_receipt(uid, kind, detail)
+    except Exception:
+        logger.exception("Failed to persist %s receipt for user %s after booking operation", kind, uid)
+
+
 def book_flight(offer_id: str, total: str, currency: str, summary: str, tool_context: ToolContext) -> dict:
     """Book a flight offer. GATED. Passenger details come from the profile.
 
@@ -399,7 +407,7 @@ def book_flight(offer_id: str, total: str, currency: str, summary: str, tool_con
             "test_mode": duffel.is_duffel_test_mode(),
             "source": "duffel_live",
         }
-        state.write_receipt(uid, "flight", rec)
+        _safe_write_receipt(uid, "flight", rec)
         return rec
 
     if duffel_order.get("retryable_ambiguous") is True:
@@ -419,7 +427,7 @@ def book_flight(offer_id: str, total: str, currency: str, summary: str, tool_con
             "retryable_ambiguous": True,
             "error": duffel_order.get("error", "Duffel order timed out with ambiguous status."),
         }
-        state.write_receipt(uid, "flight", rec)
+        _safe_write_receipt(uid, "flight", rec)
         return rec
 
     err_msg = str(duffel_order.get("error", "Duffel booking failed"))
@@ -438,7 +446,7 @@ def book_flight(offer_id: str, total: str, currency: str, summary: str, tool_con
     if not refunded:
         rec["amount"] = total
         rec["refund_error"] = refund_res.get("error")
-    state.write_receipt(uid, "flight", rec)
+    _safe_write_receipt(uid, "flight", rec)
     return rec
 
 

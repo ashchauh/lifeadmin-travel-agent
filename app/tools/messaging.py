@@ -77,7 +77,6 @@ def place_call(recipient: str, text: str, summary: str, tool_context: ToolContex
     call_url = urllib.parse.urlunsplit(
         (parsed_voice.scheme, parsed_voice.netloc, parsed_voice.path, merged_query, parsed_voice.fragment)
     )
-    status_callback = f"{public_base_url.rstrip('/')}/voice/status"
 
     tid = state.create_task(
         uid,
@@ -88,6 +87,7 @@ def place_call(recipient: str, text: str, summary: str, tool_context: ToolContex
         {"script": text, "goal": goal, "recipient": recipient},
         status="pending",
     )
+    status_callback = f"{public_base_url.rstrip('/')}/voice/status?{urllib.parse.urlencode({'task_id': tid})}"
     try:
         res = _twilio(
             "Calls",
@@ -105,7 +105,10 @@ def place_call(recipient: str, text: str, summary: str, tool_context: ToolContex
         except Exception:
             log.warning("Failed to mark call task %s failed after Twilio error", tid, exc_info=True)
         raise
-    state.update_task_payload(tid, {"call_sid": call_sid}, status="open")
+    try:
+        state.activate_call_task(tid, call_sid)
+    except Exception:
+        log.warning("Failed to activate call task %s with call_sid %s after dial", tid, call_sid, exc_info=True)
     return {"calling": True, "call_sid": call_sid, "task_id": tid,
             "note": "The call result will arrive as a follow-up message when it ends."}
 

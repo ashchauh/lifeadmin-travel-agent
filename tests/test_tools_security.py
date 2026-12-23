@@ -552,7 +552,7 @@ def test_place_call_urlencodes_joins_query_and_persists_task_before_dial(monkeyp
     assert "goal=availability+%26+price+%231" in sent_url
     parsed_qs = urllib.parse.parse_qs(urllib.parse.urlsplit(sent_url).query)
     assert parsed_qs == {"mode": ["1"], "user": ["u_alice"], "goal": ["availability & price #1"]}
-    assert dial_calls[0]["StatusCallback"] == "https://core.run.app/voice/status"
+    assert dial_calls[0]["StatusCallback"] == f"https://core.run.app/voice/status?task_id={tid}"
 
     # VOICE_AGENT_URL without query string (and with fragment) uses '?' before fragment cleanly
     monkeypatch.setenv("VOICE_AGENT_URL", "https://v.example.com/twiml#call")

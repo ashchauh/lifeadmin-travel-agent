@@ -1,10 +1,11 @@
 """All Firestore access, lazily connected."""
+import json
 import os
 import re
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 
 from google.api_core.exceptions import FailedPrecondition
 from google.cloud import firestore
@@ -152,15 +153,25 @@ def pending_approval(user_id: str) -> dict | None:
             docs = []
     if not docs:
         return None
-    a = docs[0].to_dict()
-    if datetime.fromisoformat(a["at"]) < datetime.now(timezone.utc) - timedelta(minutes=30):
-        resolve_approval(a["id"], "expired")
+    a = docs[0].to_dict() or {}
+    aid = a.get("id") or getattr(docs[0], "id", "")
+    raw_at = a.get("at")
+    expired = True
+    if isinstance(raw_at, str) and raw_at.strip():
+        try:
+            created_dt = datetime.fromisoformat(raw_at.strip())
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=UTC)
+            expired = created_dt < datetime.now(UTC) - timedelta(minutes=30)
+        except ValueError:
+            expired = True
+    if expired:
+        if isinstance(aid, str) and aid.strip():
+            resolve_approval_atomic(user_id, aid, ("pending",), "expired", check_expiry=True)
         return None
+    if "id" not in a and isinstance(aid, str) and aid.strip():
+        a["id"] = aid
     return a
-
-
-def resolve_approval(aid: str, status: str) -> None:
-    db().collection("approvals").document(aid).update({"status": status, "resolved_at": now()})
 
 
 _APPROVAL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -231,19 +242,77 @@ def write_receipt(user_id: str, kind: str, detail: dict) -> str:
     return rid
 
 
+_CURRENCY_RE = re.compile(r"[A-Z]{3}")
+_MAX_USD_AMOUNT = Decimal("1e12")
+_MIN_USD_EXPONENT = -18
+_MAX_USD_STR_LEN = 64
+_FX_QUANTIZE_UNIT = Decimal("0.000000000001")
+
+
+def _receipt_amount_usd(doc: dict) -> Decimal:
+    """Convert a persisted receipt amount to USD via FX_RATES_TO_USD, failing closed on missing rates."""
+    raw_amount = doc.get("amount")
+    if raw_amount is None or raw_amount == "":
+        return Decimal(0)
+    amount = _parse_usd(raw_amount)
+    if amount == 0:
+        return Decimal(0)
+    currency = doc.get("currency")
+    if currency is None or currency == "":
+        curr = "USD"
+    elif isinstance(currency, str):
+        curr = currency.strip().upper()
+    else:
+        raise ValueError("Invalid currency code on receipt.")
+    if not _CURRENCY_RE.fullmatch(curr):
+        raise ValueError(f"Invalid currency code on receipt: {currency!r}")
+    if curr == "USD":
+        return amount
+    raw_fx = os.environ.get("FX_RATES_TO_USD", "").strip()
+    if not raw_fx:
+        raise ValueError(f"Cannot convert receipt currency {curr} to USD without FX_RATES_TO_USD.")
+    try:
+        parsed_fx = json.loads(raw_fx)
+    except ValueError as exc:
+        raise ValueError("Invalid FX_RATES_TO_USD configuration.") from exc
+    if not isinstance(parsed_fx, dict):
+        raise ValueError("Invalid FX_RATES_TO_USD configuration.")
+    normalized_fx = {str(k).strip().upper(): v for k, v in parsed_fx.items()}
+    if curr not in normalized_fx:
+        raise ValueError(f"No USD exchange rate configured for {curr}.")
+    rate = _parse_usd(normalized_fx[curr])
+    if rate <= 0:
+        raise ValueError(f"Invalid USD exchange rate for {curr}.")
+    try:
+        usd = amount * rate
+        if not usd.is_finite() or usd > _MAX_USD_AMOUNT:
+            raise ValueError("Converted receipt amount exceeds supported range.")
+        exp = usd.as_tuple().exponent
+        if isinstance(exp, int) and exp < -12:
+            usd = usd.quantize(_FX_QUANTIZE_UNIT, rounding=ROUND_CEILING)
+    except (InvalidOperation, Overflow) as exc:
+        raise ValueError("Converted receipt amount exceeds supported range.") from exc
+    return Decimal(0) if usd == 0 else usd
+
+
 def spent_today(user_id: str) -> float:
     since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     try:
         q = db().collection("receipts").where("user_id", "==", user_id).where("at", ">=", since)
-        return sum(float(d.to_dict().get("amount", 0) or 0) for d in q.stream())
+        total = sum((_receipt_amount_usd(d.to_dict() or {}) for d in q.stream()), Decimal(0))
+        return float(total)
     except FailedPrecondition:
         q = db().collection("receipts").where("user_id", "==", user_id)
-        return sum(float(d.to_dict().get("amount", 0) or 0) for d in q.stream() if (d.to_dict().get("at") or "") >= since)
-
-
-_MAX_USD_AMOUNT = Decimal("1e12")
-_MIN_USD_EXPONENT = -18
-_MAX_USD_STR_LEN = 64
+        total = sum(
+            (
+                _receipt_amount_usd(doc)
+                for d in q.stream()
+                for doc in (d.to_dict() or {},)
+                if (doc.get("at") or "") >= since
+            ),
+            Decimal(0),
+        )
+        return float(total)
 
 
 def utc_day(dt: datetime | None = None) -> str:
@@ -506,16 +575,23 @@ def open_tasks(user_id: str) -> list[dict]:
     return [d.to_dict() for d in q.stream()]
 
 
+def _is_due_scheduled_task(doc: dict | None, current_iso: str) -> bool:
+    if not isinstance(doc, dict) or doc.get("kind") == "call":
+        return False
+    nr = doc.get("next_run")
+    return isinstance(nr, str) and bool(nr.strip()) and nr <= current_iso
+
+
 def due_tasks() -> list[dict]:
+    current = now()
     try:
-        q = db().collection("tasks").where("status", "==", "open").where("next_run", "<=", now())
-        return [d.to_dict() for d in q.stream()]
+        q = db().collection("tasks").where("status", "==", "open").where("next_run", "<=", current)
+        return [doc for d in q.stream() for doc in (d.to_dict(),) if _is_due_scheduled_task(doc, current)]
     except Exception:
         # Fallback to in-memory filter if composite index is building
         try:
             q = db().collection("tasks").where("status", "==", "open")
-            current = now()
-            return [d.to_dict() for d in q.stream() if (d.to_dict().get("next_run") or "") <= current]
+            return [doc for d in q.stream() for doc in (d.to_dict(),) if _is_due_scheduled_task(doc, current)]
         except Exception:
             return []
 
@@ -571,20 +647,69 @@ def update_task_payload(tid: str, fields: dict, status: str | None = None) -> No
 _CALL_TERMINAL_STATUSES = frozenset({"done", "failed", "busy", "no-answer", "orphaned"})
 
 
-def claim_call_task(call_sid: str, terminal_status: str) -> dict | None:
-    """Atomically claim an open call task by payload.call_sid (single-field index) and close it."""
+def activate_call_task(tid: str, call_sid: str) -> bool:
+    """Attach payload.call_sid and promote pending -> open without reopening an already-closed call task."""
+    if (
+        not isinstance(tid, str)
+        or not _APPROVAL_ID_RE.fullmatch(tid)
+        or (tid.startswith("__") and tid.endswith("__"))
+    ):
+        return False
+    if not isinstance(call_sid, str) or not call_sid.strip():
+        return False
+    clean_sid = call_sid.strip()
+    ref = db().collection("tasks").document(tid)
+
+    @firestore.transactional
+    def _activate_in_tx(tx) -> bool:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return False
+        doc = snap.to_dict() or {}
+        if doc.get("kind") != "call":
+            return False
+        raw_payload = doc.get("payload")
+        payload: dict = raw_payload if isinstance(raw_payload, dict) else {}
+        existing_sid = payload.get("call_sid")
+        if isinstance(existing_sid, str) and existing_sid.strip():
+            if existing_sid.strip() != clean_sid:
+                return False
+        upd: dict = {}
+        if not (isinstance(existing_sid, str) and existing_sid.strip()):
+            upd["payload.call_sid"] = clean_sid
+        if doc.get("status") == "pending":
+            upd["status"] = "open"
+        if upd:
+            tx.update(ref, upd)
+        return doc.get("status") in ("pending", "open")
+
+    return bool(_activate_in_tx(db().transaction()))
+
+
+def claim_call_task(call_sid: str, terminal_status: str, *, task_id: str | None = None) -> dict | None:
+    """Atomically claim a pending/open call task by task_id or payload.call_sid and close it."""
     if not isinstance(call_sid, str) or not call_sid.strip():
         return None
     if terminal_status not in _CALL_TERMINAL_STATUSES:
         raise ValueError(f"Invalid call terminal status: {terminal_status!r}")
     clean_sid = call_sid.strip()
-    matches = list(db().collection("tasks").where("payload.call_sid", "==", clean_sid).limit(2).stream())
-    if len(matches) != 1:
-        return None
-    match_doc = matches[0].to_dict() or {}
-    tid = getattr(matches[0], "id", None) or match_doc.get("id")
-    if not isinstance(tid, str) or not tid.strip():
-        return None
+    if task_id is not None:
+        if (
+            not isinstance(task_id, str)
+            or not _APPROVAL_ID_RE.fullmatch(task_id)
+            or (task_id.startswith("__") and task_id.endswith("__"))
+        ):
+            return None
+        tid = task_id
+    else:
+        matches = list(db().collection("tasks").where("payload.call_sid", "==", clean_sid).limit(2).stream())
+        if len(matches) != 1:
+            return None
+        match_doc = matches[0].to_dict() or {}
+        raw_tid = getattr(matches[0], "id", None) or match_doc.get("id")
+        if not isinstance(raw_tid, str) or not raw_tid.strip():
+            return None
+        tid = raw_tid
     ref = db().collection("tasks").document(tid)
 
     @firestore.transactional
@@ -593,11 +718,19 @@ def claim_call_task(call_sid: str, terminal_status: str) -> dict | None:
         if not snap.exists:
             return None
         doc = snap.to_dict() or {}
-        if doc.get("kind") != "call" or doc.get("status") != "open":
+        if doc.get("kind") != "call" or doc.get("status") not in ("pending", "open"):
+            return None
+        payload = dict(doc.get("payload") or {}) if isinstance(doc.get("payload"), dict) else {}
+        existing_sid = payload.get("call_sid")
+        if isinstance(existing_sid, str) and existing_sid.strip() and existing_sid.strip() != clean_sid:
             return None
         closed_at = now()
-        tx.update(ref, {"status": terminal_status, "closed_at": closed_at})
-        return {**doc, "id": doc.get("id") or tid, "status": terminal_status, "closed_at": closed_at}
+        upd: dict = {"status": terminal_status, "closed_at": closed_at}
+        if not existing_sid:
+            upd["payload.call_sid"] = clean_sid
+            payload["call_sid"] = clean_sid
+        tx.update(ref, upd)
+        return {**doc, "id": doc.get("id") or tid, "payload": payload, "status": terminal_status, "closed_at": closed_at}
 
     return _claim_in_tx(db().transaction())
 

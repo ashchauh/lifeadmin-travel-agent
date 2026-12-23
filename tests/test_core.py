@@ -120,7 +120,6 @@ def fake(monkeypatch):
     monkeypatch.setattr(core.state, "log_message", lambda *a: f.logs.append(a))
     monkeypatch.setattr(core.state, "update_user", lambda u, **k: (f.updates.append((u, k)), f.user.update(k)))
     monkeypatch.setattr(core.state, "pending_approval", lambda u: f.pending)
-    monkeypatch.setattr(core.state, "resolve_approval", lambda a, s: f.resolved.append((a, s)))
     monkeypatch.setattr(core.state, "delete_user_data", lambda u: (f.deleted.append(u), {"memories": 3, "receipts": 1})[1])
 
     def resolve_approval_atomic(user_id, aid, from_statuses, to_status, *, check_expiry=True, ttl_minutes=30):
@@ -495,12 +494,12 @@ def test_approval_finalization_when_runner_or_log_cost_raises(monkeypatch):
     assert fake_db.collections["approvals"]["ap_blk"]["status"] == "pending"
     assert "Kill switch active" in outs[0].text
 
-    # 4. state.log_cost raising in finally after runner completes -> resolving -> approved before re-raising
+    # 4. state.log_cost raising in finally after runner completes -> reply preserved AND resolving -> approved
     seed("ap_cost")
     runner_mode["mode"] = "ok"
     log_cost_should_raise = True
-    with pytest.raises(RuntimeError, match="firestore cost write failed"):
-        asyncio.run(core.handle(inb("yes ap_cost", channel="web", channel_address="u1")))
+    outs_cost = asyncio.run(core.handle(inb("yes ap_cost", channel="web", channel_address="u1")))
+    assert outs_cost and outs_cost[0].text == "All done."
     assert fake_db.collections["approvals"]["ap_cost"]["status"] == "approved"
     log_cost_should_raise = False
 

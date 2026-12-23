@@ -22,6 +22,7 @@ class Inbound(BaseModel):
     thread_id: str | None = None
     external_id: str | None = None   # vendor message id, for dedupe
     sender_verified: bool = True     # False for forwarded / third-party content
+    wrap_text: bool = True           # False when caller already nonce-wrapped untrusted spans in text
 
 
 class Outbound(BaseModel):
