@@ -97,7 +97,6 @@ def specialist(name: str, description: str, instruction: str, tools: list, model
 
     return LlmAgent(name=name, model=model, description=description,
                     instruction=_dynamic_instruction,
-                    before_agent_callback=ctxmod.load_into_state,
                     tools=tools + MEMORY_TOOLS + TASK_TOOLS + CONTEXT_TOOLS + SEARCH_TOOLS)
 
 
