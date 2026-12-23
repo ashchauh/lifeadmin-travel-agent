@@ -12,6 +12,21 @@ CORE_SVC="lifeadmin-core"
 WORKER_SVC="lifeadmin-browser-worker"
 PROFILES_BUCKET="${PROJECT}-lifeadmin-profiles"
 
+MODEL="${MODEL:-gemini-3.5-flash}"
+SMART_MODEL="${SMART_MODEL:-gemini-3.8-flash}"
+COMPUTER_USE_MODEL="${COMPUTER_USE_MODEL:-gemini-3.8-flash}"
+AGENT_ENGINE_ID="${AGENT_ENGINE_ID:-}"
+FX_RATES_TO_USD="${FX_RATES_TO_USD:-}"
+CORE_SA="${CORE_SA:-}"
+VPC_NETWORK="${VPC_NETWORK:-}"
+VPC_SUBNET="${VPC_SUBNET:-}"
+VPC_EGRESS="${VPC_EGRESS:-private-ranges-only}"
+
+if { [ -n "$VPC_NETWORK" ] && [ -z "$VPC_SUBNET" ]; } || { [ -z "$VPC_NETWORK" ] && [ -n "$VPC_SUBNET" ]; }; then
+  echo "Error: Set both VPC_NETWORK and VPC_SUBNET together, or leave both empty." >&2
+  exit 1
+fi
+
 echo "======================================================================"
 echo "Deploying LifeAdmin to Project: $PROJECT (Region: $REGION)"
 echo "======================================================================"
@@ -34,24 +49,11 @@ if ! gcloud storage buckets describe "gs://$PROFILES_BUCKET" --project "$PROJECT
   gcloud storage buckets create "gs://$PROFILES_BUCKET" --project "$PROJECT" --location "$REGION" || true
 fi
 
-# 3. Build and Deploy Browser Worker Service
-echo "--> Deploying Browser Worker Microservice ($WORKER_SVC)..."
-gcloud run deploy "$WORKER_SVC" \
-  --source ./worker \
-  --region "$REGION" \
-  --project "$PROJECT" \
-  --allow-unauthenticated \
-  --cpu 2 \
-  --memory 4Gi \
-  --concurrency 10 \
-  --timeout 300 \
-  --set-env-vars "PROFILE_DIR=/mnt/profiles"
+# 3. Resolve Service Accounts & Secret Manager Bindings (before any deploy)
+PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
+SA_COMPUTE="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+CORE_INVOKER_SA="${CORE_SA:-$SA_COMPUTE}"
 
-WORKER_URL=$(gcloud run services describe "$WORKER_SVC" --region "$REGION" --project "$PROJECT" --format='value(status.url)')
-echo "Browser Worker deployed at: $WORKER_URL"
-
-# 4. Define Secrets Mapping for Secret Manager
-# Ensure required base secrets exist in Secret Manager
 if ! gcloud secrets describe internal-key --project "$PROJECT" >/dev/null 2>&1; then
   echo "--> Creating secret 'internal-key' in Secret Manager..."
   openssl rand -hex 16 | tr -d '\n' | gcloud secrets create internal-key --data-file=- --project "$PROJECT"
@@ -62,7 +64,13 @@ if ! gcloud secrets describe places-key --project "$PROJECT" >/dev/null 2>&1; th
   echo -n "placeholder-places-key" | gcloud secrets create places-key --data-file=- --project "$PROJECT"
 fi
 
-SECRETS="INTERNAL_API_KEY=internal-key:latest,GOOGLE_PLACES_API_KEY=places-key:latest"
+if ! gcloud secrets describe worker-secret --project "$PROJECT" >/dev/null 2>&1; then
+  echo "--> Creating secret 'worker-secret' in Secret Manager..."
+  openssl rand -hex 32 | tr -d '\n' | gcloud secrets create worker-secret --data-file=- --project "$PROJECT"
+fi
+
+SECRETS="INTERNAL_API_KEY=internal-key:latest,GOOGLE_PLACES_API_KEY=places-key:latest,WORKER_SHARED_SECRET=worker-secret:latest"
+WORKER_SECRETS="WORKER_SHARED_SECRET=worker-secret:latest"
 
 # Optional secrets appended if present in Secret Manager
 for s in duffel-token:DUFFEL_TOKEN stripe-secret:STRIPE_SECRET_KEY twilio-token:TWILIO_AUTH_TOKEN google-oauth-secret:GOOGLE_OAUTH_CLIENT_SECRET; do
@@ -73,26 +81,111 @@ for s in duffel-token:DUFFEL_TOKEN stripe-secret:STRIPE_SECRET_KEY twilio-token:
   fi
 done
 
-# 5. Build and Deploy Main LifeAdmin Core Service
-echo "--> Deploying Core Service ($CORE_SVC)..."
-gcloud run deploy "$CORE_SVC" \
-  --source . \
-  --region "$REGION" \
-  --project "$PROJECT" \
-  --allow-unauthenticated \
-  --min-instances 1 \
-  --max-instances 10 \
-  --concurrency 20 \
-  --timeout 300 \
-  --no-cpu-throttling \
-  --set-env-vars "GOOGLE_CLOUD_PROJECT=$PROJECT,GOOGLE_CLOUD_LOCATION=$REGION,GOOGLE_GENAI_USE_VERTEXAI=TRUE,MODEL=${MODEL:-gemini-3.5-flash},SMART_MODEL=${SMART_MODEL:-gemini-3.8-flash},COMPUTER_USE_MODEL=${COMPUTER_USE_MODEL:-gemini-3.8-flash},AGENT_ENGINE_ID=${AGENT_ENGINE_ID:-},BROWSER_WORKER_URL=$WORKER_URL" \
-  --set-secrets "$SECRETS"
+remove_worker_all_users() {
+  local all_users
+  all_users="$(gcloud run services get-iam-policy "$WORKER_SVC" \
+    --region "$REGION" \
+    --project "$PROJECT" \
+    --flatten='bindings[].members' \
+    --filter='bindings.role=roles/run.invoker AND bindings.members=allUsers' \
+    --format='value(bindings.members)')"
+  if printf '%s\n' "$all_users" | grep -qx 'allUsers'; then
+    echo "--> Removing allUsers invoker binding from $WORKER_SVC..."
+    gcloud run services remove-iam-policy-binding "$WORKER_SVC" \
+      --region "$REGION" \
+      --project "$PROJECT" \
+      --member="allUsers" \
+      --role="roles/run.invoker"
+  fi
+}
 
+grant_worker_invoker() {
+  echo "--> Granting roles/run.invoker on $WORKER_SVC to $CORE_INVOKER_SA..."
+  gcloud run services add-iam-policy-binding "$WORKER_SVC" \
+    --region "$REGION" \
+    --project "$PROJECT" \
+    --member="serviceAccount:${CORE_INVOKER_SA}" \
+    --role="roles/run.invoker"
+}
+
+deploy_worker() {
+  echo "--> Deploying Browser Worker Microservice ($WORKER_SVC)..."
+  # Note: When VPC_NETWORK/VPC_SUBNET are set, --ingress internal requires core Direct VPC egress
+  # with either --vpc-egress=private-ranges-only + Private Google Access + run.app -> private.googleapis.com DNS,
+  # or --vpc-egress=all-traffic + Cloud NAT.
+  local worker_args=(
+    --source ./worker
+    --region "$REGION"
+    --project "$PROJECT"
+    --no-allow-unauthenticated
+    --cpu 2
+    --memory 4Gi
+    --concurrency 10
+    --max-instances 5
+    --timeout 300
+    --set-env-vars "^|^PROFILE_DIR=/mnt/profiles"
+    --set-secrets "$WORKER_SECRETS"
+  )
+  if [ -n "$VPC_NETWORK" ] && [ -n "$VPC_SUBNET" ]; then
+    worker_args+=(--ingress internal)
+  fi
+  gcloud run deploy "$WORKER_SVC" "${worker_args[@]}"
+  remove_worker_all_users
+}
+
+deploy_core() {
+  local worker_url="$1"
+  echo "--> Deploying Core Service ($CORE_SVC)..."
+  local core_env="^|^GOOGLE_CLOUD_PROJECT=${PROJECT}|GOOGLE_CLOUD_LOCATION=${REGION}|GOOGLE_GENAI_USE_VERTEXAI=TRUE|MODEL=${MODEL}|SMART_MODEL=${SMART_MODEL}|COMPUTER_USE_MODEL=${COMPUTER_USE_MODEL}|AGENT_ENGINE_ID=${AGENT_ENGINE_ID}|BROWSER_WORKER_URL=${worker_url}|FX_RATES_TO_USD=${FX_RATES_TO_USD}"
+  local core_args=(
+    --source .
+    --region "$REGION"
+    --project "$PROJECT"
+    --allow-unauthenticated
+    --min-instances 1
+    --max-instances 10
+    --concurrency 20
+    --timeout 300
+    --no-cpu-throttling
+    --set-env-vars "$core_env"
+    --set-secrets "$SECRETS"
+  )
+  if [ -n "$CORE_SA" ]; then
+    core_args+=(--service-account "$CORE_SA")
+  fi
+  if [ -n "$VPC_NETWORK" ] && [ -n "$VPC_SUBNET" ]; then
+    core_args+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress "$VPC_EGRESS")
+  fi
+  gcloud run deploy "$CORE_SVC" "${core_args[@]}"
+}
+
+# 4. Rollout Core & Browser Worker in skew-safe order
+CORE_EXISTS=false
+WORKER_EXISTS=false
+if gcloud run services describe "$CORE_SVC" --region "$REGION" --project "$PROJECT" >/dev/null 2>&1; then
+  CORE_EXISTS=true
+fi
+if gcloud run services describe "$WORKER_SVC" --region "$REGION" --project "$PROJECT" >/dev/null 2>&1; then
+  WORKER_EXISTS=true
+fi
+
+if [ "$CORE_EXISTS" = true ] && [ "$WORKER_EXISTS" = true ]; then
+  WORKER_URL=$(gcloud run services describe "$WORKER_SVC" --region "$REGION" --project "$PROJECT" --format='value(status.url)')
+  deploy_core "$WORKER_URL"
+  grant_worker_invoker
+  deploy_worker
+else
+  deploy_worker
+  grant_worker_invoker
+  WORKER_URL=$(gcloud run services describe "$WORKER_SVC" --region "$REGION" --project "$PROJECT" --format='value(status.url)')
+  deploy_core "$WORKER_URL"
+fi
+
+echo "Browser Worker deployed at: $WORKER_URL"
 CORE_URL=$(gcloud run services describe "$CORE_SVC" --region "$REGION" --project "$PROJECT" --format='value(status.url)')
 
-# 6. Configure Cloud Scheduler Periodic Tick (Holds and Standing Watches)
+# 5. Configure Cloud Scheduler Periodic Tick (Holds and Standing Watches)
 echo "--> Configuring Cloud Scheduler tick job..."
-SA_COMPUTE="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
 gcloud scheduler jobs create http "$CORE_SVC-tick" \
   --location "$REGION" \
   --project "$PROJECT" \
