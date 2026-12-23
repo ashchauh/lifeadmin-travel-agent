@@ -1,8 +1,10 @@
 """All Firestore access, lazily connected."""
 import os
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
+from google.api_core.exceptions import FailedPrecondition
 from google.cloud import firestore
 
 _client = None
@@ -92,6 +94,28 @@ def standing_rules(user_id: str) -> list[dict]:
     return [d.to_dict() for d in q.stream()]
 
 
+def deactivate_standing_rule(user_id: str, rule_id: str) -> bool:
+    """Transactionally verify ownership and deactivate a standing rule."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        return False
+    if not isinstance(rule_id, str) or not rule_id.strip() or rule_id != rule_id.strip() or "/" in rule_id or rule_id in (".", ".."):
+        return False
+    ref = db().collection("standing_rules").document(rule_id)
+
+    @firestore.transactional
+    def _deactivate(tx) -> bool:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return False
+        doc = snap.to_dict() or {}
+        if doc.get("user_id") != user_id or not doc.get("active", True):
+            return False
+        tx.update(ref, {"active": False, "deactivated_at": now()})
+        return True
+
+    return bool(_deactivate(db().transaction()))
+
+
 # approvals
 def create_approval(user_id: str, session_id: str, request_id: str, tool: str, args: dict, summary: str) -> str:
     aid = new_id(8)
@@ -139,12 +163,258 @@ def spent_today(user_id: str) -> float:
     try:
         q = db().collection("receipts").where("user_id", "==", user_id).where("at", ">=", since)
         return sum(float(d.to_dict().get("amount", 0) or 0) for d in q.stream())
-    except Exception:
-        try:
-            q = db().collection("receipts").where("user_id", "==", user_id)
-            return sum(float(d.to_dict().get("amount", 0) or 0) for d in q.stream() if (d.to_dict().get("at") or "") >= since)
-        except Exception:
-            return 0.0
+    except FailedPrecondition:
+        q = db().collection("receipts").where("user_id", "==", user_id)
+        return sum(float(d.to_dict().get("amount", 0) or 0) for d in q.stream() if (d.to_dict().get("at") or "") >= since)
+
+
+_MAX_USD_AMOUNT = Decimal("1e12")
+_MIN_USD_EXPONENT = -18
+_MAX_USD_STR_LEN = 64
+
+
+def utc_day(dt: datetime | None = None) -> str:
+    """Return YYYY-MM-DD in UTC for single-document daily spend accounting."""
+    if dt is None:
+        utc_dt = datetime.now(UTC)
+    elif dt.tzinfo is not None:
+        utc_dt = dt.astimezone(UTC)
+    else:
+        utc_dt = dt.replace(tzinfo=UTC)
+    return utc_dt.strftime("%Y-%m-%d")
+
+
+def _spend_doc_id(user_id: str, day: str) -> str:
+    if not isinstance(user_id, str) or not user_id.strip() or "/" in user_id or user_id in (".", ".."):
+        raise ValueError("Invalid user_id for spend accounting.")
+    if not isinstance(day, str) or not day.strip() or "/" in day:
+        raise ValueError("Invalid day for spend accounting.")
+    return f"{user_id}_{day}"
+
+
+def _parse_usd(value, default: str = "0") -> Decimal:
+    if value is True or value is False:
+        raise ValueError("Boolean is not a valid USD amount.")
+    raw = default if value is None else value
+    raw_str = raw.strip() if isinstance(raw, str) else str(raw)
+    if not raw_str or len(raw_str) > _MAX_USD_STR_LEN:
+        raise ValueError(f"Invalid USD amount: {value!r}")
+    try:
+        dec = Decimal(raw_str)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid USD amount: {value!r}") from exc
+    if not dec.is_finite() or dec < 0 or dec > _MAX_USD_AMOUNT:
+        raise ValueError(f"Out-of-range USD amount: {value!r}")
+    exp = dec.as_tuple().exponent
+    if not isinstance(exp, int) or exp < _MIN_USD_EXPONENT:
+        raise ValueError(f"Excessive USD decimal scale: {value!r}")
+    return Decimal(0) if dec == 0 else dec
+
+
+def _format_usd(val: Decimal) -> str:
+    if not val.is_finite() or val < 0 or val > _MAX_USD_AMOUNT:
+        raise ValueError(f"Out-of-range USD amount: {val!r}")
+    exp = val.as_tuple().exponent
+    if not isinstance(exp, int) or exp < _MIN_USD_EXPONENT:
+        raise ValueError(f"Excessive USD decimal scale: {val!r}")
+    if val == 0:
+        return "0"
+    text = format(val, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".") or "0"
+    return "0" if text in ("-0", "") else text
+
+
+def _is_expired_iso(expires_at: str | None, now_dt: datetime) -> bool:
+    if not isinstance(expires_at, str) or not expires_at:
+        return True
+    try:
+        exp_dt = datetime.fromisoformat(expires_at)
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=UTC)
+        return exp_dt <= now_dt
+    except ValueError:
+        return True
+
+
+def get_daily_spend_usd(user_id: str, *, day: str | None = None) -> Decimal:
+    """Return committed + active non-expired reserved USD for the UTC day, falling back to spent_today when absent."""
+    day_str = day or utc_day()
+    snap = db().collection("spend_daily").document(_spend_doc_id(user_id, day_str)).get()
+    if not snap.exists:
+        return _parse_usd(spent_today(user_id))
+    doc = snap.to_dict() or {}
+    committed = _parse_usd(doc.get("committed_usd"), "0")
+    reserved = _parse_usd(doc.get("reserved_usd"), "0")
+    now_dt = datetime.now(UTC)
+    reservations = doc.get("reservations") or {}
+    expired_total = Decimal(0)
+    if isinstance(reservations, dict):
+        for entry in reservations.values():
+            if (
+                isinstance(entry, dict)
+                and entry.get("status") == "reserved"
+                and _is_expired_iso(entry.get("expires_at"), now_dt)
+            ):
+                expired_total += _parse_usd(entry.get("amount_usd"), "0")
+    active_reserved = max(Decimal(0), reserved - expired_total)
+    return committed + active_reserved
+
+
+def reserve_spend(
+    user_id: str,
+    amount_usd: Decimal | float | str,
+    cap_usd: Decimal | float | str,
+    reservation_id: str,
+    *,
+    ttl_seconds: int = 300,
+    day: str | None = None,
+) -> bool:
+    """Atomically reserve USD against the user's UTC-day spend_daily document, reclaiming expired holds."""
+    amount = _parse_usd(amount_usd)
+    cap = _parse_usd(cap_usd)
+    if amount < 0 or cap < 0:
+        raise ValueError("Spend amount and daily cap must be non-negative.")
+    if not isinstance(reservation_id, str) or not reservation_id.strip() or "." in reservation_id:
+        raise ValueError("Invalid reservation_id.")
+    day_str = day or utc_day()
+    ref = db().collection("spend_daily").document(_spend_doc_id(user_id, day_str))
+
+    # Compute legacy receipts seed outside the transaction when the daily doc does not exist yet.
+    seed_usd: Decimal | None = None
+    pre_snap = ref.get()
+    if not pre_snap.exists:
+        seed_usd = _parse_usd(spent_today(user_id))
+
+    @firestore.transactional
+    def _reserve(tx) -> bool:
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        expires_iso = (now_dt + timedelta(seconds=ttl_seconds)).isoformat()
+        snap = ref.get(transaction=tx)
+        if snap.exists:
+            doc = snap.to_dict() or {}
+            committed = _parse_usd(doc.get("committed_usd"), "0")
+            reserved = _parse_usd(doc.get("reserved_usd"), "0")
+            reservations = dict(doc.get("reservations") or {})
+        else:
+            committed = seed_usd if seed_usd is not None else _parse_usd(spent_today(user_id))
+            reserved = Decimal(0)
+            reservations = {}
+
+        if reservation_id in reservations:
+            existing = reservations[reservation_id]
+            return isinstance(existing, dict) and existing.get("status") == "reserved"
+
+        for rid, entry in list(reservations.items()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("status") == "reserved"
+                and _is_expired_iso(entry.get("expires_at"), now_dt)
+            ):
+                entry_amt = _parse_usd(entry.get("amount_usd"), "0")
+                reserved = max(Decimal(0), reserved - entry_amt)
+                reservations[rid] = {**entry, "status": "expired", "expired_at": now_iso}
+
+        if committed + reserved + amount > cap:
+            return False
+
+        reserved += amount
+        reservations[reservation_id] = {
+            "amount_usd": _format_usd(amount),
+            "status": "reserved",
+            "expires_at": expires_iso,
+            "at": now_iso,
+        }
+        tx.set(
+            ref,
+            {
+                "user_id": user_id,
+                "day": day_str,
+                "committed_usd": _format_usd(committed),
+                "reserved_usd": _format_usd(reserved),
+                "reservations": reservations,
+                "updated_at": now_iso,
+            },
+        )
+        return True
+
+    return bool(_reserve(db().transaction()))
+
+
+def commit_spend(user_id: str, reservation_id: str, *, day: str | None = None) -> bool:
+    """Atomically transition a spend reservation to committed (handles expired reservations safely)."""
+    day_str = day or utc_day()
+    ref = db().collection("spend_daily").document(_spend_doc_id(user_id, day_str))
+
+    @firestore.transactional
+    def _commit(tx) -> bool:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return False
+        doc = snap.to_dict() or {}
+        reservations = dict(doc.get("reservations") or {})
+        entry = reservations.get(reservation_id)
+        if not isinstance(entry, dict):
+            return False
+        prior_status = entry.get("status")
+        if prior_status not in ("reserved", "expired"):
+            return False
+        committed = _parse_usd(doc.get("committed_usd"), "0")
+        reserved = _parse_usd(doc.get("reserved_usd"), "0")
+        amt = _parse_usd(entry.get("amount_usd"), "0")
+        if prior_status == "reserved":
+            reserved = max(Decimal(0), reserved - amt)
+        committed += amt
+        now_iso = now()
+        reservations[reservation_id] = {**entry, "status": "committed", "committed_at": now_iso}
+        tx.set(
+            ref,
+            {
+                **doc,
+                "committed_usd": _format_usd(committed),
+                "reserved_usd": _format_usd(reserved),
+                "reservations": reservations,
+                "updated_at": now_iso,
+            },
+        )
+        return True
+
+    return bool(_commit(db().transaction()))
+
+
+def release_spend(user_id: str, reservation_id: str, *, day: str | None = None) -> bool:
+    """Atomically release an active spend reservation (no-op if already committed, released, expired, or missing)."""
+    day_str = day or utc_day()
+    ref = db().collection("spend_daily").document(_spend_doc_id(user_id, day_str))
+
+    @firestore.transactional
+    def _release(tx) -> bool:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return False
+        doc = snap.to_dict() or {}
+        reservations = dict(doc.get("reservations") or {})
+        entry = reservations.get(reservation_id)
+        if not isinstance(entry, dict) or entry.get("status") != "reserved":
+            return False
+        reserved = _parse_usd(doc.get("reserved_usd"), "0")
+        amt = _parse_usd(entry.get("amount_usd"), "0")
+        reserved = max(Decimal(0), reserved - amt)
+        now_iso = now()
+        reservations[reservation_id] = {**entry, "status": "released", "released_at": now_iso}
+        tx.set(
+            ref,
+            {
+                **doc,
+                "reserved_usd": _format_usd(reserved),
+                "reservations": reservations,
+                "updated_at": now_iso,
+            },
+        )
+        return True
+
+    return bool(_release(db().transaction()))
 
 
 # tasks: holds and standing watches

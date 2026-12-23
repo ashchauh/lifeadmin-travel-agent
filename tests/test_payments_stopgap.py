@@ -532,7 +532,8 @@ def test_gated_tool_wrapper_and_turn_tracker_reset_across_sequential_turns(monke
         del tool_context
         return {"paid": amount}
 
-    async def async_pay(amount: float) -> dict:
+    async def async_pay(amount: float, tool_context: ToolContext) -> dict:
+        del tool_context
         return {"paid": amount}
 
     t_sync = approvals.gated_tool(sync_pay, "pay")
@@ -542,12 +543,17 @@ def test_gated_tool_wrapper_and_turn_tracker_reset_across_sequential_turns(monke
     assert approvals.get_turn_tracker() is None
 
     async def exercise():
+        monkeypatch.setattr(state, "config", lambda: {"kill_switch": False})
+        monkeypatch.setattr(state, "get_user", lambda _u: {"daily_cap": 1000.0, "paused": False})
+        monkeypatch.setattr(state, "spent_today", lambda _u: 0.0)
+        monkeypatch.setattr(state, "get_daily_spend_usd", lambda _u: 0.0)
+        monkeypatch.setattr(state, "standing_rules", lambda _u: [])
+        monkeypatch.setattr(state, "reserve_spend", lambda *_a, **_kw: True)
+        monkeypatch.setattr(state, "commit_spend", lambda *_a, **_kw: True)
+        monkeypatch.setattr(state, "release_spend", lambda *_a, **_kw: True)
+        tc = NS(state={"user_id": "u1", "standing_rules": []})
         with approvals.turn_tracker_scope() as tr:
             assert not tr.started.is_set()
-            monkeypatch.setattr(state, "config", lambda: {"kill_switch": False})
-            monkeypatch.setattr(state, "get_user", lambda _u: {"daily_cap": 1000.0, "paused": False})
-            monkeypatch.setattr(state, "spent_today", lambda _u: 0.0)
-            tc = NS(state={"user_id": "u1", "standing_rules": []})
             assert await t_sync.check_require_confirmation({"amount": 10.0}, tc) is True  # type: ignore[arg-type]
             assert not tr.started.is_set()
             contextvars.copy_context().run(t_sync.func, 10.0, tc)
@@ -555,7 +561,7 @@ def test_gated_tool_wrapper_and_turn_tracker_reset_across_sequential_turns(monke
         assert approvals.get_turn_tracker() is None
 
         with approvals.turn_tracker_scope() as tr_async:
-            res = await t_async.func(20.0)
+            res = await t_async.func(20.0, tc)
             assert res == {"paid": 20.0}
             assert tr_async.started.is_set()
         assert approvals.get_turn_tracker() is None
@@ -568,7 +574,14 @@ def test_gated_tool_wrapper_and_turn_tracker_reset_across_sequential_turns(monke
         monkeypatch.setattr(
             core.state,
             "get_user",
-            lambda u: {"user_id": u, "consented": True, "paused": False, "session_id": f"s_{u}", "profile": {}},
+            lambda u: {
+                "user_id": u,
+                "consented": True,
+                "paused": False,
+                "daily_cap": 1000.0,
+                "session_id": f"s_{u}",
+                "profile": {},
+            },
         )
         monkeypatch.setattr(core.ctxmod, "build", lambda _u: {})
 
