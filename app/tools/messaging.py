@@ -44,8 +44,13 @@ def send_whatsapp(recipient: str, text: str, summary: str, tool_context: ToolCon
     if not sid or not token or not wa_from:
         return {"error": "Twilio not configured."}
     res = _twilio("Messages", {"From": wa_from, "To": f"whatsapp:{recipient}", "Body": text})
-    state.write_receipt(tool_context.state["user_id"], "whatsapp_sent",
+    uid = tool_context.state["user_id"]
+    state.write_receipt(uid, "whatsapp_sent",
                         {"summary": summary, "to": recipient, "sid": res["sid"], "vendor_tag": vendor_tag})
+    try:
+        state.record_vendor_thread(uid, recipient, vendor_tag=vendor_tag, sid=res["sid"])
+    except Exception:
+        log.warning("Failed to record vendor_thread after WhatsApp send (sid=%s)", res["sid"], exc_info=True)
     return {"sent": True, "sid": res["sid"]}
 
 

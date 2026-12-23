@@ -1,5 +1,6 @@
 """HTTP surface: one webhook per channel, an authenticated API for web/mobile, a scheduler tick, and ops."""
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
@@ -10,16 +11,31 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
+from google.auth import exceptions as google_auth_exceptions
+import httpx
 from pydantic import ValidationError
 
 from app import auth, core
 from app.channels import adapters
 from app.envelope import Inbound
-from app.harness import guard, state
+from app.harness import guard, state, tasks_queue
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
-app = FastAPI(title="lifeadmin")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        try:
+            await adapters.close_http_client()
+        finally:
+            await tasks_queue.close_http_client()
+
+
+app = FastAPI(title="lifeadmin", lifespan=lifespan)
 
 _SCHEDULER_MAX_CONCURRENCY = 5
 _SCHEDULER_LEASE_SECONDS = 300
@@ -35,6 +51,22 @@ _VOICE_TERMINAL_STATUS = {
 async def _process(inb: Inbound) -> None:
     outs = await core.handle(inb)
     await adapters.deliver(outs)
+
+
+async def _dispatch(inb: Inbound, bg: BackgroundTasks) -> None:
+    try:
+        mode = tasks_queue.dispatch_mode()
+    except ValueError as exc:
+        log.error("Invalid async dispatch configuration: %s", exc)
+        raise HTTPException(status_code=500, detail="Invalid async dispatch configuration.") from exc
+    if mode == "inline":
+        bg.add_task(_process, inb)
+        return
+    try:
+        await tasks_queue.enqueue_inbound(inb)
+    except (ValueError, RuntimeError, httpx.HTTPError, google_auth_exceptions.GoogleAuthError) as exc:
+        log.exception("Failed to enqueue inbound task for channel=%s", inb.channel)
+        raise HTTPException(status_code=503, detail="Unable to enqueue webhook task.") from exc
 
 
 async def _parse_string_form(
@@ -93,7 +125,7 @@ async def whatsapp(
     except (ValueError, ValidationError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if inb:
-        bg.add_task(_process, inb)
+        await _dispatch(inb, bg)
     return Response(content="<Response></Response>", media_type="application/xml")
 
 
@@ -110,7 +142,7 @@ async def imessage(request: Request, bg: BackgroundTasks, x_signature: str = Hea
     except (ValueError, ValidationError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if inb:
-        bg.add_task(_process, inb)
+        await _dispatch(inb, bg)
     return Response(status_code=202)
 
 
@@ -132,7 +164,7 @@ async def email(
     except (ValueError, ValidationError, KeyError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if inb:
-        bg.add_task(_process, inb)
+        await _dispatch(inb, bg)
     return Response(status_code=202)
 
 
@@ -229,11 +261,29 @@ async def voice_status(
                     f"CALL ENDED [{t['id']}] status={raw_status} result={wrapped_result}. "
                     "Report to the user and close the task."
                 ),
+                external_id=f"voice:{t['id']}:{call_sid}",
                 sender_verified=False,
                 wrap_text=False,
             )
-            bg.add_task(_process, inb)
+            await _dispatch(inb, bg)
     return Response(status_code=200)
+
+
+@app.post("/tasks/process")
+async def process_task(
+    request: Request,
+    x_api_key: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    """Cloud Tasks target endpoint processing queued Inbound turns."""
+    auth.verify_tasks_auth(x_api_key, authorization)
+    payload = await _parse_json_dict(request)
+    try:
+        inb = Inbound.model_validate(payload)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid Inbound payload: {exc}") from exc
+    await _process(inb)
+    return {"ok": True}
 
 
 @app.get("/")
@@ -248,6 +298,7 @@ def index():
             "/webhook/whatsapp": "POST - Twilio webhook",
             "/webhook/imessage": "POST - iMessage webhook",
             "/webhook/email": "POST - SendGrid webhook",
+            "/tasks/process": "POST - Cloud Tasks inbound worker",
             "/scheduler/tick": "POST - background holds and watches",
             "/healthz": "GET - health probe"
         }

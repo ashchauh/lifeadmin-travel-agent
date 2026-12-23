@@ -33,7 +33,9 @@ def test_whatsapp_vendor_reply_routes_to_owner_unverified(monkeypatch):
 def test_email_parse(monkeypatch):
     monkeypatch.setattr(adapters, "_resolve_user", lambda c, a: "u1" if a == "sam@x.com" else None)
     i = adapters.Email.parse({"from": "Sam <Sam@X.com>", "subject": "DMV", "text": "pls handle", "attachments": [{"type": "application/pdf", "content": "QUJD"}]})
+    assert i is not None
     assert i.user_id == "u1" and i.text.startswith("DMV") and i.attachments[0].mime_type == "application/pdf"
+    assert i.sender_verified is False
 
 
 def test_adapters_num_media_web_channel_empty_addr_ambiguous_vendor_and_400(monkeypatch):
@@ -104,9 +106,9 @@ def test_adapters_num_media_web_channel_empty_addr_ambiguous_vendor_and_400(monk
         assert adapters.WhatsApp.parse({"From": "whatsapp:   ", "Body": "hi", "NumMedia": "0"}) is None
     assert db_called is False and vendor_called is False
 
-    # 4. _owner_of_vendor_thread scans up to 20 latest receipts, handles fallback query and errors fail-closed,
+    # 4. _owner_of_vendor_thread queries vendor_threads by phone_hash, handles fallback query and errors fail-closed,
     # and returns None when >1 distinct owners exist.
-    receipt_rows: list[dict] = []
+    thread_rows: list[dict] = []
     fail_order_by = {"fail": False}
     fail_all = {"fail": False}
 
@@ -131,29 +133,29 @@ def test_adapters_num_media_web_channel_empty_addr_ambiguous_vendor_and_400(monk
                 raise RuntimeError("firestore down")
             return [NS(to_dict=lambda r=r: dict(r)) for r in self._rows]
 
-    class _ReceiptsDb:
+    class _VendorThreadsDb:
         def collection(self, name):
-            assert name == "receipts"
-            return _Query(receipt_rows)
+            assert name == "vendor_threads"
+            return _Query(thread_rows)
 
-    monkeypatch.setattr(state, "db", lambda: _ReceiptsDb())
+    monkeypatch.setattr(state, "db", lambda: _VendorThreadsDb())
 
-    receipt_rows[:] = [
-        {"kind": "whatsapp_sent", "to": "+91999", "user_id": " u1 ", "at": "2026-12-23T10:00:00Z"},
-        {"kind": "whatsapp_sent", "to": "+91999", "user_id": "u1", "at": None},
+    ph = state.vendor_phone_hash("+91999")
+    thread_rows[:] = [
+        {"phone_hash": ph, "phone": "+91999", "user_id": " u1 ", "updated_at": "2026-12-23T10:00:00Z"},
     ]
     assert adapters._owner_of_vendor_thread("+91999") == "u1"
 
-    # Fallback query path (when order_by raises) still sorts safely with None "at" and strips uid.
+    # Fallback query path (when order_by raises) still resolves single owner safely.
     fail_order_by["fail"] = True
     assert adapters._owner_of_vendor_thread("+91999") == "u1"
 
     # Ambiguous multi-user thread returns None.
-    receipt_rows.append({"kind": "whatsapp_sent", "to": "+91999", "user_id": "u2", "at": "2026-12-23T10:10:00Z"})
+    thread_rows.append({"phone_hash": ph, "phone": "+91999", "user_id": "u2", "updated_at": "2026-12-23T10:10:00Z"})
     assert adapters._owner_of_vendor_thread("+91999") is None
 
     # Total Firestore failure fails closed to None.
-    receipt_rows[:] = [{"kind": "whatsapp_sent", "to": "+91999", "user_id": "u1", "at": "2026-12-23T10:00:00Z"}]
+    thread_rows[:] = [{"phone_hash": ph, "phone": "+91999", "user_id": "u1", "updated_at": "2026-12-23T10:00:00Z"}]
     fail_all["fail"] = True
     assert adapters._owner_of_vendor_thread("+91999") is None
 
