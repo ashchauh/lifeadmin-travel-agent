@@ -149,10 +149,10 @@ def spent_today(user_id: str) -> float:
 
 # tasks: holds and standing watches
 def create_task(user_id: str, kind: str, description: str, next_run: str | None, interval_min: int | None,
-                payload: dict | None = None) -> str:
+                payload: dict | None = None, status: str = "open") -> str:
     tid = new_id(8)
     db().collection("tasks").document(tid).set({"id": tid, "user_id": user_id, "kind": kind,
-                                                "description": description, "status": "open",
+                                                "description": description, "status": status,
                                                 "next_run": next_run, "interval_min": interval_min,
                                                 "payload": payload or {}, "runs": 0, "at": now()})
     return tid
@@ -188,6 +188,41 @@ def bump_task(tid: str, interval_min: int | None) -> None:
 
 def close_task(tid: str, status: str = "done") -> None:
     db().collection("tasks").document(tid).update({"status": status, "closed_at": now()})
+
+
+def close_task_for_user(user_id: str, tid: str, status: str = "done") -> bool:
+    """Transactionally verify task ownership and close the task; return False if missing or owned by another user."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        return False
+    if not isinstance(tid, str) or not tid.strip() or tid != tid.strip() or "/" in tid or tid in (".", ".."):
+        return False
+    ref = db().collection("tasks").document(tid)
+
+    @firestore.transactional
+    def _close_in_tx(tx) -> bool:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return False
+        doc = snap.to_dict() or {}
+        if doc.get("user_id") != user_id:
+            return False
+        tx.update(ref, {"status": status, "closed_at": now()})
+        return True
+
+    return bool(_close_in_tx(db().transaction()))
+
+
+def update_task_payload(tid: str, fields: dict, status: str | None = None) -> None:
+    """Update specific payload keys using dot-notation and optionally transition task status."""
+    upd: dict = {}
+    for k, v in (fields or {}).items():
+        if not isinstance(k, str) or not k or "." in k:
+            raise ValueError(f"Invalid payload field name: {k!r}")
+        upd[f"payload.{k}"] = v
+    if status is not None:
+        upd["status"] = status
+    if upd:
+        db().collection("tasks").document(tid).update(upd)
 
 
 # misc

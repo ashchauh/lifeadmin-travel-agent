@@ -37,6 +37,9 @@ def create_watch(tool_context: ToolContext, description: str, check_every_minute
     return {"task_id": tid, "first_check": nxt}
 
 
+ALLOWED_TASK_OUTCOMES = frozenset({"done", "cancelled", "failed"})
+
+
 def close_task(tool_context: ToolContext, task_id: str, outcome: str) -> dict:
     """Mark a hold or watch finished.
 
@@ -44,8 +47,17 @@ def close_task(tool_context: ToolContext, task_id: str, outcome: str) -> dict:
         task_id: from hold_task / create_watch / the open task list.
         outcome: "done", "cancelled", or "failed".
     """
-    state.close_task(task_id, outcome)
-    return {"closed": task_id}
+    if not isinstance(outcome, str) or outcome not in ALLOWED_TASK_OUTCOMES:
+        return {"error": f"Invalid outcome {outcome!r}. Allowed values: done, cancelled, failed."}
+    if not isinstance(task_id, str) or not task_id.strip() or "/" in task_id or task_id.strip() in (".", ".."):
+        return {"error": "Invalid task_id."}
+    uid = tool_context.state.get("user_id")
+    if not isinstance(uid, str) or not uid.strip():
+        return {"error": "Missing user identity."}
+    clean_id = task_id.strip()
+    if not state.close_task_for_user(uid, clean_id, outcome):
+        return {"error": "Task not found or not authorized."}
+    return {"closed": clean_id, "outcome": outcome}
 
 
 def list_open_tasks(tool_context: ToolContext) -> dict:
