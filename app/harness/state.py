@@ -1,5 +1,7 @@
 """All Firestore access, lazily connected."""
+import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -7,9 +9,11 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 
+import httpx
 from google.api_core.exceptions import FailedPrecondition
 from google.cloud import firestore
 
+log = logging.getLogger(__name__)
 _client = None
 
 
@@ -50,8 +54,19 @@ def update_profile(user_id: str, **fields) -> None:
 
 
 def find_user_by_address(channel: str, address: str) -> dict | None:
-    docs = list(db().collection("users").where(f"addresses.{channel}", "==", address).limit(1).stream())
-    return docs[0].to_dict() if docs else None
+    """Look up a user by channel address, failing closed (None) on invalid input or ambiguous matches."""
+    if not isinstance(channel, str) or not isinstance(address, str):
+        return None
+    clean_chan = channel.strip()
+    clean_addr = address.strip()
+    if not clean_chan or not clean_addr or any(c in clean_chan for c in ("/", ".", " ", "\t", "\n", "\r")):
+        return None
+    docs = list(db().collection("users").where(f"addresses.{clean_chan}", "==", clean_addr).limit(2).stream())
+    if len(docs) == 1:
+        return docs[0].to_dict()
+    if len(docs) > 1:
+        log.warning("Ambiguous address lookup for channel=%s; refusing match.", clean_chan)
+    return None
 
 
 def find_user_by_oidc_sub(sub: str) -> dict | None:
@@ -596,8 +611,85 @@ def due_tasks() -> list[dict]:
             return []
 
 
+def lease_due_tasks(owner_token: str, *, lease_seconds: int = 300, limit: int = 50) -> list[dict]:
+    """Claim due scheduled tasks transactionally with a TTL lease, excluding open call tasks."""
+    if not isinstance(owner_token, str) or not owner_token.strip():
+        raise ValueError("owner_token must be a non-empty string.")
+    if lease_seconds <= 0 or limit <= 0:
+        raise ValueError("lease_seconds and limit must be positive.")
+    clean_owner = owner_token.strip()
+    candidates = due_tasks()
+    if not candidates:
+        return []
+    client = db()
+    claimed: list[dict] = []
+    for cand in candidates:
+        if len(claimed) >= limit:
+            break
+        tid = cand.get("id") if isinstance(cand, dict) else None
+        if (
+            not isinstance(tid, str)
+            or not _APPROVAL_ID_RE.fullmatch(tid)
+            or (tid.startswith("__") and tid.endswith("__"))
+        ):
+            continue
+        ref = client.collection("tasks").document(tid)
+
+        @firestore.transactional
+        def _claim_due(tx, task_ref=ref, task_id=tid) -> dict | None:
+            snap = task_ref.get(transaction=tx)
+            if not snap.exists:
+                return None
+            doc = snap.to_dict() or {}
+            now_dt = datetime.now(UTC)
+            now_iso = now_dt.isoformat()
+            if doc.get("status") != "open" or not _is_due_scheduled_task(doc, now_iso):
+                return None
+            raw_lease = doc.get("lease_until")
+            if isinstance(raw_lease, str) and raw_lease.strip() and not _is_expired_iso(raw_lease, now_dt):
+                if doc.get("lease_owner") != clean_owner:
+                    return None
+            lease_until = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+            upd = {"lease_owner": clean_owner, "lease_until": lease_until, "leased_at": now_iso}
+            tx.update(task_ref, upd)
+            return {**doc, "id": doc.get("id") or task_id, **upd}
+
+        leased_doc = _claim_due(client.transaction())
+        if leased_doc is not None:
+            claimed.append(leased_doc)
+    return claimed
+
+
+def release_task_lease(tid: str, owner_token: str) -> bool:
+    """Release an active task lease if currently held by owner_token."""
+    if (
+        not isinstance(tid, str)
+        or not _APPROVAL_ID_RE.fullmatch(tid)
+        or (tid.startswith("__") and tid.endswith("__"))
+    ):
+        return False
+    if not isinstance(owner_token, str) or not owner_token.strip():
+        return False
+    clean_owner = owner_token.strip()
+    client = db()
+    ref = client.collection("tasks").document(tid)
+
+    @firestore.transactional
+    def _release(tx) -> bool:
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return False
+        doc = snap.to_dict() or {}
+        if doc.get("lease_owner") != clean_owner:
+            return False
+        tx.update(ref, {"lease_owner": None, "lease_until": None})
+        return True
+
+    return bool(_release(client.transaction()))
+
+
 def bump_task(tid: str, interval_min: int | None) -> None:
-    upd = {"runs": firestore.Increment(1), "last_run": now()}
+    upd = {"runs": firestore.Increment(1), "last_run": now(), "lease_owner": None, "lease_until": None}
     if interval_min:
         upd["next_run"] = (datetime.now(timezone.utc) + timedelta(minutes=interval_min)).isoformat()
     else:
@@ -752,13 +844,56 @@ def log_message(user_id: str, direction: str, text: str, channel: str) -> None:
                                      "channel": channel, "at": now()})
 
 
+def _delete_refs_in_batches(client, refs: list, *, batch_size: int = 450) -> None:
+    """Delete Firestore DocumentReferences in chunked write batches (fallback to direct delete on minimal mocks)."""
+    if not refs:
+        return
+    batch_factory = getattr(client, "batch", None)
+    if callable(batch_factory):
+        for i in range(0, len(refs), batch_size):
+            batch = batch_factory()
+            for ref in refs[i : i + batch_size]:
+                batch.delete(ref)
+            batch.commit()
+    else:
+        for ref in refs:
+            ref.delete()
+
+
 def delete_user_data(user_id: str) -> dict:
-    removed = {}
-    for coll in ("memories", "standing_rules", "approvals", "receipts", "tasks", "costs", "messages"):
-        docs = list(db().collection(coll).where("user_id", "==", user_id).stream())
-        for d in docs:
-            d.reference.delete()
+    """Revoke OAuth grant (best-effort), purge all user collections including spend_daily, and log hashed audit."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("user_id must be a non-empty string.")
+    clean_uid = user_id.strip()
+    client = db()
+
+    oauth_revoked = False
+    user = get_user(clean_uid)
+    oauth_cfg = user.get("google_oauth") if isinstance(user, dict) else None
+    if isinstance(oauth_cfg, dict):
+        tok = oauth_cfg.get("refresh_token") or oauth_cfg.get("access_token")
+        if isinstance(tok, str) and tok.strip():
+            try:
+                resp = httpx.post("https://oauth2.googleapis.com/revoke", data={"token": tok.strip()}, timeout=5.0)
+                oauth_revoked = resp.status_code == 200
+                if not oauth_revoked:
+                    log.warning("Google OAuth revocation returned HTTP %s for user_hash=%s", resp.status_code, hashlib.sha256(clean_uid.encode("utf-8")).hexdigest()[:12])
+            except Exception:
+                log.warning("Failed to revoke Google OAuth token during account deletion", exc_info=True)
+
+    removed: dict[str, int] = {}
+    refs_to_delete: list = []
+    for coll in ("memories", "standing_rules", "approvals", "receipts", "spend_daily", "tasks", "costs", "messages"):
+        docs = list(client.collection(coll).where("user_id", "==", clean_uid).stream())
         removed[coll] = len(docs)
-    db().collection("users").document(user_id).delete()
-    db().collection("deletions").add({"user_id": user_id, "at": now(), "removed": removed})
+        refs_to_delete.extend(d.reference for d in docs)
+    refs_to_delete.append(client.collection("users").document(clean_uid))
+    _delete_refs_in_batches(client, refs_to_delete)
+
+    client.collection("deletions").add({
+        "user_id_hash": hashlib.sha256(clean_uid.encode("utf-8")).hexdigest(),
+        "at": now(),
+        "removed": removed,
+        "oauth_revoked": oauth_revoked,
+    })
     return removed

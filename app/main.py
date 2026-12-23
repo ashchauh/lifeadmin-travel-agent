@@ -1,7 +1,9 @@
 """HTTP surface: one webhook per channel, an authenticated API for web/mobile, a scheduler tick, and ops."""
+import asyncio
 import json
 import logging
 import os
+import uuid
 
 from dotenv import load_dotenv
 
@@ -16,7 +18,11 @@ from app.envelope import Inbound
 from app.harness import guard, state
 
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
 app = FastAPI(title="lifeadmin")
+
+_SCHEDULER_MAX_CONCURRENCY = 5
+_SCHEDULER_LEASE_SECONDS = 300
 
 _VOICE_TERMINAL_STATUS = {
     "completed": "done",
@@ -154,14 +160,36 @@ async def scheduler_tick(
     x_api_key: str = Header(default=""),
     authorization: str = Header(default=""),
 ):
-    """Cloud Scheduler hits this every 5 minutes. Runs due holds and watches."""
+    """Cloud Scheduler hits this every 5 minutes. Runs leased due holds and watches concurrently."""
     auth.verify_scheduler_auth(x_api_key, authorization)
-    ran = 0
-    for t in state.due_tasks():
-        outs = await core.run_scheduled(t)
-        await adapters.deliver(outs)
-        ran += 1
-    return {"ran": ran}
+    owner_token = f"tick-{uuid.uuid4().hex[:12]}"
+    leased = state.lease_due_tasks(owner_token, lease_seconds=_SCHEDULER_LEASE_SECONDS)
+    if not leased:
+        return {"ran": 0, "failed": 0}
+
+    sem = asyncio.Semaphore(_SCHEDULER_MAX_CONCURRENCY)
+
+    async def _run_one(task: dict) -> bool:
+        async with sem:
+            try:
+                outs = await core.run_scheduled(task)
+                await adapters.deliver(outs)
+                return True
+            except Exception:
+                log.exception("Scheduled task %s failed", task.get("id"))
+                return False
+            finally:
+                tid = task.get("id")
+                if isinstance(tid, str) and tid:
+                    try:
+                        state.release_task_lease(tid, owner_token)
+                    except Exception:
+                        log.warning("Failed to release lease for task %s", tid, exc_info=True)
+
+    results = await asyncio.gather(*(_run_one(t) for t in leased))
+    ran = sum(1 for ok in results if ok)
+    failed = len(results) - ran
+    return {"ran": ran, "failed": failed}
 
 
 @app.post("/voice/status")
