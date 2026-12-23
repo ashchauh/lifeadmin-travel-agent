@@ -638,7 +638,7 @@ def test_describe_for_user_renders_all_fields_and_redacts_pan_in_prompt_and_fire
         "Condition: weekday morning",
         "Max amount: 250 USD",
         "Hi, confirm 40 tees?",
-        "Reply YES to approve or NO to skip.",
+        "Reply YES ap1 to approve or NO ap1 to skip.",
     ):
         assert expected in msg, f"Missing {expected!r} in:\n{msg}"
 
@@ -650,7 +650,7 @@ def test_describe_for_user_renders_all_fields_and_redacts_pan_in_prompt_and_fire
         assert "Checkout page" in c_msg
         assert "4111 1111 1111 1111" not in c_msg
         assert "****-****-****-1111" in c_msg
-        assert "Reply YES to continue or NO to stop here." in c_msg
+        assert "Reply YES ap9 to continue or NO ap9 to stop here." in c_msg
         redacted = approvals.redact_sensitive_args(tool_name, pan_args)
         assert redacted["text"] == "****-****-****-1111"
         # Original dict is not mutated in place
