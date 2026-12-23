@@ -83,18 +83,39 @@ class ScriptedTravelAgent(BaseLlm):
 def demo(monkeypatch):
     f = NS(user={"user_id": "demo", "consented": True, "paused": False, "session_id": "demo-s1", "profile": {},
                 "daily_cap": 500.0},
-          pending=None, approvals=[])
+          pending=None, approvals=[], approval_docs={})
     monkeypatch.setattr(core.state, "get_user", lambda u: f.user)
     monkeypatch.setattr(core.state, "log_message", lambda *a: None)
     monkeypatch.setattr(core.state, "log_cost", lambda *a, **k: None)
     monkeypatch.setattr(core.state, "update_user", lambda u, **k: f.user.update(k))
     monkeypatch.setattr(core.state, "pending_approval", lambda u: f.pending)
     monkeypatch.setattr(core.state, "resolve_approval", lambda a, s: None)
+
+    def resolve_approval_atomic(user_id, aid, from_statuses, to_status, *, check_expiry=True, ttl_minutes=30):
+        del check_expiry, ttl_minutes
+        doc = f.approval_docs.get(aid)
+        if not doc or doc.get("user_id") != user_id:
+            return "not_found", None
+        if doc.get("status") not in set(from_statuses):
+            return "conflict", dict(doc)
+        doc["status"] = to_status
+        return "ok", dict(doc)
+
+    monkeypatch.setattr(core.state, "resolve_approval_atomic", resolve_approval_atomic)
     monkeypatch.setattr(core.state, "config", lambda: {"kill_switch": False})
     monkeypatch.setattr(core.state, "spent_today", lambda u: 0.0)
+    monkeypatch.setattr(core.state, "get_daily_spend_usd", lambda u: 0.0)
+    monkeypatch.setattr(core.state, "standing_rules", lambda u: [])
+    monkeypatch.setattr(core.state, "reserve_spend", lambda *a, **k: True)
+    monkeypatch.setattr(core.state, "commit_spend", lambda *a, **k: True)
+    monkeypatch.setattr(core.state, "release_spend", lambda *a, **k: True)
 
     def create_approval(user_id, session_id, request_id, tool, args, summary):
-        f.approvals.append({"request_id": request_id, "tool": tool, "args": args}); return "ap1"
+        del session_id, summary
+        f.approvals.append({"request_id": request_id, "tool": tool, "args": args})
+        f.approval_docs["ap1"] = {"id": "ap1", "user_id": user_id, "request_id": request_id, "status": "pending"}
+        f.pending = f.approval_docs["ap1"]
+        return "ap1"
     monkeypatch.setattr(core.state, "create_approval", create_approval)
 
     agent = LlmAgent(name="coordinator", model=ScriptedTravelAgent(model="scripted"), instruction="x",
@@ -136,11 +157,11 @@ def test_full_demo_rehearsal(demo, capsys):
     assert "Total: 184.40 USD" in req[0].text and "JetBlue BOS-JFK" in req[0].text
     assert BOOKED == [], "must not book before the user says yes"
 
-    demo.pending = {"id": "ap1", "request_id": demo.approvals[0]["request_id"]}
-    log("YOU", "yes")
-    r4 = say("yes")
+    log("YOU", "yes ap1")
+    r4 = say("yes ap1")
     log("AGENT", r4[0].text)
     assert BOOKED == [("off_A", "184.40")], "book_flight must run exactly once, with the approved offer and total"
+    assert demo.approval_docs["ap1"]["status"] == "approved"
     assert "K7QXNP" in r4[0].text
 
     with capsys.disabled():

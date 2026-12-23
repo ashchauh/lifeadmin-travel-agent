@@ -7,7 +7,7 @@ from google.adk.tools import FunctionTool
 from google.adk.tools.google_search_tool import GoogleSearchTool
 
 from app.harness import context as ctxmod
-from app.harness.approvals import gated_tool
+from app.harness.approvals import gated_tool, policy_only_confirmation, track_side_effect
 from app.tools import browser, google_workspace as gw, memory_tools as mem, messaging, places, tasks, travel, weather
 
 
@@ -34,8 +34,15 @@ House rules, always:
 # Tool sets ---------------------------------------------------------------------------------------
 CONTEXT_TOOLS = [FunctionTool(weather.get_weather), FunctionTool(places.geocode), FunctionTool(places.search_nearby),
                  FunctionTool(places.travel_time)]
-MEMORY_TOOLS = [FunctionTool(f) for f in (mem.save_profile, mem.save_household, mem.remember, mem.set_standing_rule,
-                                          mem.what_do_you_know, mem.forget_source)]
+MEMORY_TOOLS = [
+    FunctionTool(mem.save_profile),
+    FunctionTool(mem.save_household),
+    FunctionTool(mem.remember),
+    FunctionTool(track_side_effect(mem.set_standing_rule), require_confirmation=policy_only_confirmation()),
+    FunctionTool(mem.cancel_standing_rule),
+    FunctionTool(mem.what_do_you_know),
+    FunctionTool(mem.forget_source),
+]
 TASK_TOOLS = [FunctionTool(f) for f in (tasks.hold_task, tasks.create_watch, tasks.close_task, tasks.list_open_tasks)]
 INBOX_READ = [FunctionTool(gw.search_email), FunctionTool(gw.read_email), FunctionTool(gw.list_calendar)]
 SEND_AS_USER = [gated_tool(gw.send_email, "send_as_user"), gated_tool(messaging.send_whatsapp, "send_as_user"),

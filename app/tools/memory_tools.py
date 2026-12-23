@@ -1,8 +1,10 @@
 """Profile, household, memories and standing rules. Saving is free (it is the user's own data); the user can
 list and delete everything."""
+import math
+
 from google.adk.tools import ToolContext
 
-from app.harness import state
+from app.harness import approvals, state
 
 
 def save_profile(tool_context: ToolContext, given_name: str = "", family_name: str = "", born_on: str = "", gender: str = "",
@@ -49,18 +51,67 @@ def remember(tool_context: ToolContext, text: str, category: str = "preference")
     return {"remembered": mid}
 
 
-def set_standing_rule(tool_context: ToolContext, action_label: str, condition: str, max_amount: float = 0) -> dict:
+def set_standing_rule(
+    tool_context: ToolContext,
+    action_label: str,
+    condition: str,
+    max_amount: float | None = None,
+) -> dict:
     """Create a standing approval: the user approves once, and matching actions run without asking again.
     Only call this when the user explicitly says "always" or "from now on". Repeat the rule back verbatim.
+    Note: `condition` text is advisory context for the assistant and is not code-enforced.
 
     Args:
-        action_label: the gated action label, e.g. "book_padel_court", "reorder_minoxidil", "pay_toll".
-        condition: when it applies, e.g. "when a slot opens Tue/Thu evenings".
-        max_amount: cap per action in USD; 0 means no money involved.
+        action_label: an exact gated tool name from approvals.GATED_TOOL_ACTIONS (e.g. "book_flight", "send_whatsapp").
+        condition: advisory description of when it applies (not code-enforced).
+        max_amount: cap per action in USD; required and > 0 for money-spending tools.
     """
-    rid = state.add_standing_rule(tool_context.state["user_id"], action_label, condition, max_amount or None)
-    tool_context.state["standing_rules"] = state.standing_rules(tool_context.state["user_id"])
-    return {"rule_id": rid, "message_to_user": f"Standing rule saved: {action_label} {condition}" + (f", up to ${max_amount}" if max_amount else "") + ". Say 'cancel rule' any time."}
+    if not isinstance(action_label, str) or action_label not in approvals.GATED_TOOL_ACTIONS:
+        allowed = ", ".join(sorted(approvals.GATED_TOOL_ACTIONS))
+        return {"error": f"Invalid action_label {action_label!r}. Allowed gated tools: {allowed}."}
+
+    kind = approvals.GATED_TOOL_ACTIONS[action_label]
+    stored_cap: float | None
+    if max_amount is None:
+        stored_cap = None
+    elif isinstance(max_amount, bool) or not isinstance(max_amount, (int, float)) or not math.isfinite(max_amount) or max_amount < 0:
+        return {"error": "max_amount must be a finite non-negative number."}
+    else:
+        stored_cap = float(max_amount)
+
+    if kind in approvals.MONEY_KINDS and (stored_cap is None or stored_cap <= 0):
+        return {"error": f"Money action {action_label!r} requires a positive max_amount cap in USD."}
+
+    uid = tool_context.state["user_id"]
+    rid = state.add_standing_rule(uid, action_label, condition, stored_cap)
+    tool_context.state["standing_rules"] = state.standing_rules(uid)
+    cap_note = f", up to ${stored_cap:g} USD" if stored_cap is not None else ""
+    return {
+        "rule_id": rid,
+        "message_to_user": (
+            f"Standing rule saved ({rid}): {action_label} ({condition}){cap_note}. "
+            "Note: the condition text is advisory only and is not code-enforced; "
+            f"use cancel_standing_rule with rule ID {rid} or say 'cancel rule' any time."
+        ),
+    }
+
+
+def cancel_standing_rule(tool_context: ToolContext, rule_id: str) -> dict:
+    """Cancel an active standing approval rule owned by the current user.
+
+    Args:
+        rule_id: standing rule ID returned by set_standing_rule or what_do_you_know.
+    """
+    uid = tool_context.state.get("user_id")
+    if not isinstance(uid, str) or not uid.strip():
+        return {"error": "Missing user identity."}
+    if not isinstance(rule_id, str) or not rule_id.strip() or "/" in rule_id or rule_id.strip() in (".", ".."):
+        return {"error": "Invalid rule_id."}
+    clean_id = rule_id.strip()
+    if not state.deactivate_standing_rule(uid, clean_id):
+        return {"error": "Standing rule not found or not authorized."}
+    tool_context.state["standing_rules"] = state.standing_rules(uid)
+    return {"cancelled": clean_id, "message_to_user": f"Standing rule {clean_id} cancelled."}
 
 
 def what_do_you_know(tool_context: ToolContext) -> dict:

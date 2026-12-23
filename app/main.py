@@ -1,20 +1,29 @@
 """HTTP surface: one webhook per channel, an authenticated API for web/mobile, a scheduler tick, and ops."""
+import json
 import logging
 import os
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
+from pydantic import ValidationError
 
-from app import core
+from app import auth, core
 from app.channels import adapters
 from app.envelope import Inbound
-from app.harness import state
+from app.harness import guard, state
 
 logging.basicConfig(level=logging.INFO)
 app = FastAPI(title="lifeadmin")
-API_KEY = os.environ.get("INTERNAL_API_KEY", "")
+
+_VOICE_TERMINAL_STATUS = {
+    "completed": "done",
+    "no-answer": "no-answer",
+    "busy": "busy",
+    "failed": "failed",
+}
 
 
 async def _process(inb: Inbound) -> None:
@@ -22,9 +31,61 @@ async def _process(inb: Inbound) -> None:
     await adapters.deliver(outs)
 
 
+async def _parse_string_form(
+    request: Request,
+    *,
+    allow_multipart: bool = True,
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """Parse form fields, closing FormData handles and rejecting multipart file uploads with HTTP 400."""
+    if not allow_multipart:
+        ctype = request.headers.get("content-type", "").lower()
+        if "multipart/form-data" in ctype:
+            raise HTTPException(status_code=400, detail="Multipart file uploads are not supported.")
+    try:
+        form = await request.form()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid form payload.") from exc
+    try:
+        items: list[tuple[str, str]] = []
+        as_dict: dict[str, str] = {}
+        for k, v in form.multi_items():
+            if not isinstance(v, str):
+                raise HTTPException(status_code=400, detail="Multipart file uploads are not supported.")
+            items.append((k, v))
+            as_dict[k] = v
+        return items, as_dict
+    finally:
+        await form.close()
+
+
+def _parse_json_bytes_as_dict(raw: bytes) -> dict:
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object.")
+    return payload
+
+
+async def _parse_json_dict(request: Request) -> dict:
+    return _parse_json_bytes_as_dict(await request.body())
+
+
 @app.post("/webhook/whatsapp")
-async def whatsapp(request: Request, bg: BackgroundTasks):
-    inb = adapters.WhatsApp.parse(dict(await request.form()))
+async def whatsapp(
+    request: Request,
+    bg: BackgroundTasks,
+    x_twilio_signature: str = Header(default=""),
+):
+    url = auth.require_twilio_precheck(request, x_twilio_signature)
+    items, form_dict = await _parse_string_form(request, allow_multipart=False)
+    if not auth.verify_twilio_signature(url, items, x_twilio_signature):
+        raise HTTPException(status_code=401, detail="Invalid Twilio signature.")
+    try:
+        inb = adapters.WhatsApp.parse(form_dict)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if inb:
         bg.add_task(_process, inb)
     return Response(content="<Response></Response>", media_type="application/xml")
@@ -32,40 +93,69 @@ async def whatsapp(request: Request, bg: BackgroundTasks):
 
 @app.post("/webhook/imessage")
 async def imessage(request: Request, bg: BackgroundTasks, x_signature: str = Header(default="")):
+    if not os.environ.get("IMESSAGE_WEBHOOK_SECRET", "").strip() or not x_signature.strip():
+        raise HTTPException(status_code=401, detail="Missing or unconfigured iMessage signature.")
     body = await request.body()
     if not adapters.IMessage.verify(body, x_signature):
-        raise HTTPException(401)
-    inb = adapters.IMessage.parse(await request.json())
+        raise HTTPException(status_code=401, detail="Invalid iMessage signature.")
+    payload = _parse_json_bytes_as_dict(body)
+    try:
+        inb = adapters.IMessage.parse(payload)
+    except (ValueError, ValidationError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if inb:
         bg.add_task(_process, inb)
     return Response(status_code=202)
 
 
 @app.post("/webhook/email")
-async def email(request: Request, bg: BackgroundTasks):
-    ctype = request.headers.get("content-type", "")
-    payload = dict(await request.form()) if "form" in ctype else await request.json()
-    inb = adapters.Email.parse(payload)
+async def email(
+    request: Request,
+    bg: BackgroundTasks,
+    authorization: str = Header(default=""),
+):
+    auth.verify_email_webhook(authorization)
+    ctype = request.headers.get("content-type", "").lower()
+    if "form" in ctype:
+        _items, payload_form = await _parse_string_form(request)
+        payload: dict = payload_form
+    else:
+        payload = await _parse_json_dict(request)
+    try:
+        inb = adapters.Email.parse(payload)
+    except (ValueError, ValidationError, KeyError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if inb:
         bg.add_task(_process, inb)
     return Response(status_code=202)
 
 
 @app.post("/api/message")
-async def api_message(request: Request, x_user_id: str = Header(...), x_api_key: str = Header(default="")):
+async def api_message(
+    request: Request,
+    authorization: str = Header(default=""),
+):
     """Web and mobile apps. Synchronous: returns the replies in the response body."""
-    if API_KEY and x_api_key != API_KEY:
-        raise HTTPException(401)
-    inb = adapters.Web.parse(await request.json(), x_user_id)
+    claims = auth.verify_google_oidc(authorization)
+    user = state.find_user_by_oidc_sub(claims["sub"])
+    if not user or not isinstance(user.get("user_id"), str) or not user["user_id"].strip():
+        raise HTTPException(status_code=403, detail="User account is not linked to this identity.")
+    payload = await _parse_json_dict(request)
+    try:
+        inb = adapters.Web.parse(payload, user["user_id"])
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     outs = await core.handle(inb)
     return {"replies": [o.model_dump() for o in outs]}
 
 
 @app.post("/scheduler/tick")
-async def scheduler_tick(x_api_key: str = Header(default="")):
+async def scheduler_tick(
+    x_api_key: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
     """Cloud Scheduler hits this every 5 minutes. Runs due holds and watches."""
-    if API_KEY and x_api_key != API_KEY:
-        raise HTTPException(401)
+    auth.verify_scheduler_auth(x_api_key, authorization)
     ran = 0
     for t in state.due_tasks():
         outs = await core.run_scheduled(t)
@@ -75,19 +165,43 @@ async def scheduler_tick(x_api_key: str = Header(default="")):
 
 
 @app.post("/voice/status")
-async def voice_status(request: Request, bg: BackgroundTasks):
+async def voice_status(
+    request: Request,
+    bg: BackgroundTasks,
+    x_twilio_signature: str = Header(default=""),
+):
     """Twilio call status + the voice agent's transcript summary come back here and wake the agent."""
-    form = dict(await request.form())
-    if form.get("CallStatus") in ("completed", "no-answer", "busy", "failed"):
-        docs = list(state.db().collection("tasks").where("kind", "==", "call").where("payload.call_sid", "==", form.get("CallSid")).limit(1).stream())
-        if docs:
-            t = docs[0].to_dict()
-            user = state.get_user(t["user_id"])
+    url = auth.require_twilio_precheck(request, x_twilio_signature)
+    items, form_dict = await _parse_string_form(request, allow_multipart=False)
+    if not auth.verify_twilio_signature(url, items, x_twilio_signature):
+        raise HTTPException(status_code=401, detail="Invalid Twilio signature.")
+    call_sid = (form_dict.get("CallSid") or "").strip()
+    if not call_sid:
+        raise HTTPException(status_code=400, detail="Missing CallSid.")
+    raw_status = (form_dict.get("CallStatus") or "").strip()
+    terminal_status = _VOICE_TERMINAL_STATUS.get(raw_status)
+    if terminal_status:
+        t = state.claim_call_task(call_sid, terminal_status)
+        if t:
+            uid = t.get("user_id")
+            user = state.get_user(uid) if isinstance(uid, str) and uid.strip() else None
+            if not user:
+                state.close_task(t["id"], "orphaned")
+                return Response(status_code=200)
             chan, addr = core._preferred_channel(user)
-            inb = Inbound(user_id=t["user_id"], channel=chan, channel_address=addr,
-                          text=f"CALL ENDED [{t['id']}] status={form.get('CallStatus')} result={form.get('Result', form.get('Summary', 'no summary'))}. Report to the user and close the task.")
+            raw_result = form_dict.get("Result") or form_dict.get("Summary") or "no summary"
+            wrapped_result = guard.wrap(f"voice call {call_sid}", raw_result)
+            inb = Inbound(
+                user_id=t["user_id"],
+                channel=chan,
+                channel_address=addr,
+                text=(
+                    f"CALL ENDED [{t['id']}] status={raw_status} result={wrapped_result}. "
+                    "Report to the user and close the task."
+                ),
+                sender_verified=False,
+            )
             bg.add_task(_process, inb)
-            state.close_task(t["id"], "done")
     return Response(status_code=200)
 
 

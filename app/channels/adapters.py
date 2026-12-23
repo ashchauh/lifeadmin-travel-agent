@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import os
+from typing import Any, Literal
 
 import httpx
 
@@ -14,8 +15,14 @@ log = logging.getLogger("channels")
 
 
 def _resolve_user(channel: str, address: str) -> str | None:
-    u = state.find_user_by_address(channel, address)
+    if not isinstance(address, str) or not address.strip():
+        return None
+    u = state.find_user_by_address(channel, address.strip())
     return u["user_id"] if u else None
+
+
+_MAX_NUM_MEDIA = 10
+_WEB_CHANNELS = frozenset({"web", "mobile"})
 
 
 class WhatsApp:
@@ -24,15 +31,31 @@ class WhatsApp:
 
     @staticmethod
     def parse(form: dict) -> Inbound | None:
-        frm = form.get("From", "").replace("whatsapp:", "")
+        raw_num = form.get("NumMedia", 0)
+        if raw_num is None or raw_num == "":
+            num_media = 0
+        elif isinstance(raw_num, bool) or not isinstance(raw_num, (int, str)):
+            raise ValueError("Invalid NumMedia value.")
+        else:
+            try:
+                num_media = int(raw_num)
+            except ValueError as exc:
+                raise ValueError("Invalid NumMedia value.") from exc
+        if num_media < 0 or num_media > _MAX_NUM_MEDIA:
+            raise ValueError(f"NumMedia must be between 0 and {_MAX_NUM_MEDIA}.")
+
+        raw_from = form.get("From") or ""
+        frm = raw_from.replace("whatsapp:", "", 1).strip() if isinstance(raw_from, str) else ""
+        if not frm:
+            return None
         uid = _resolve_user("whatsapp", frm)
         atts = []
-        for i in range(int(form.get("NumMedia", 0) or 0)):
-            atts.append(Attachment(mime_type=form.get(f"MediaContentType{i}", "image/jpeg"), url=form.get(f"MediaUrl{i}")))
+        for i in range(num_media):
+            atts.append(Attachment(mime_type=form.get(f"MediaContentType{i}") or "image/jpeg", url=form.get(f"MediaUrl{i}")))
         if uid:
             return Inbound(user_id=uid, channel="whatsapp", channel_address=frm, text=form.get("Body", ""),
                            attachments=atts, external_id=form.get("MessageSid"))
-        # Not a user: treat as a vendor reply to an open negotiation. Route to the user who last wrote to this number.
+        # Not a user: treat as a vendor reply to an open negotiation. Fail closed if multiple users wrote to this number.
         owner = _owner_of_vendor_thread(frm)
         if owner:
             return Inbound(user_id=owner, channel="whatsapp", channel_address=frm, text=form.get("Body", ""),
@@ -49,16 +72,30 @@ class WhatsApp:
 
 
 def _owner_of_vendor_thread(phone: str) -> str | None:
+    if not isinstance(phone, str) or not phone.strip():
+        return None
+    clean_phone = phone.strip()
     try:
-        docs = list(state.db().collection("receipts").where("kind", "==", "whatsapp_sent").where("to", "==", phone)
-                    .order_by("at", direction="DESCENDING").limit(1).stream())
+        docs = list(state.db().collection("receipts").where("kind", "==", "whatsapp_sent").where("to", "==", clean_phone)
+                    .order_by("at", direction="DESCENDING").limit(20).stream())
     except Exception:
         try:
-            docs = list(state.db().collection("receipts").where("kind", "==", "whatsapp_sent").where("to", "==", phone).stream())
-            docs.sort(key=lambda d: d.to_dict().get("at", ""), reverse=True)
+            docs = list(state.db().collection("receipts").where("kind", "==", "whatsapp_sent").where("to", "==", clean_phone).stream())
+            docs.sort(key=lambda d: str((d.to_dict() or {}).get("at") or ""), reverse=True)
+            docs = docs[:20]
         except Exception:
+            log.warning("Failed to query vendor receipts for %s; failing closed.", clean_phone, exc_info=True)
             docs = []
-    return docs[0].to_dict()["user_id"] if docs else None
+    owners: set[str] = set()
+    for d in docs:
+        uid = (d.to_dict() or {}).get("user_id")
+        if isinstance(uid, str) and uid.strip():
+            owners.add(uid.strip())
+    if len(owners) == 1:
+        return next(iter(owners))
+    if len(owners) > 1:
+        log.warning("Ambiguous vendor thread for phone %s across %d users; ignoring reply.", clean_phone, len(owners))
+    return None
 
 
 class IMessage:
@@ -67,8 +104,11 @@ class IMessage:
 
     @staticmethod
     def verify(body: bytes, signature: str) -> bool:
-        secret = os.environ.get("IMESSAGE_WEBHOOK_SECRET", "")
-        return not secret or hmac.compare_digest(hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(), signature or "")
+        secret = os.environ.get("IMESSAGE_WEBHOOK_SECRET", "").strip()
+        if not secret or not isinstance(signature, str) or not signature.strip():
+            return False
+        expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected.encode("utf-8"), signature.strip().lower().encode("utf-8"))
 
     @staticmethod
     def parse(payload: dict) -> Inbound | None:
@@ -121,9 +161,25 @@ class Web:
 
     @staticmethod
     def parse(payload: dict, user_id: str) -> Inbound:
-        atts = [Attachment(**a) for a in payload.get("attachments", [])]
-        return Inbound(user_id=user_id, channel=payload.get("channel", "web"), channel_address=user_id,
-                       text=payload.get("text", ""), attachments=atts)
+        channel = payload.get("channel", "web")
+        if not isinstance(channel, str) or channel not in _WEB_CHANNELS:
+            raise ValueError(f"Unsupported channel {channel!r}; expected 'web' or 'mobile'.")
+        web_channel: Literal["web", "mobile"] = "mobile" if channel == "mobile" else "web"
+        raw_atts = payload.get("attachments", [])
+        if raw_atts is None:
+            raw_atts = []
+        if not isinstance(raw_atts, list) or not all(isinstance(a, dict) for a in raw_atts):
+            raise ValueError("attachments must be a list of objects.")
+        if len(raw_atts) > _MAX_NUM_MEDIA:
+            raise ValueError(f"Too many attachments (max {_MAX_NUM_MEDIA}).")
+        raw_text = payload.get("text", "")
+        if raw_text is None:
+            raw_text = ""
+        if not isinstance(raw_text, str):
+            raise ValueError("text must be a string.")
+        atts = [Attachment(**a) for a in raw_atts]
+        return Inbound(user_id=user_id, channel=web_channel, channel_address=user_id,
+                       text=raw_text, attachments=atts)
 
     @staticmethod
     async def send(out: Outbound) -> None:
@@ -133,7 +189,14 @@ class Web:
                 await c.post(push, json=out.model_dump())
 
 
-ADAPTERS = {"whatsapp": WhatsApp, "imessage": IMessage, "email": Email, "web": Web, "mobile": Web, "sms": WhatsApp}
+ADAPTERS: dict[str, Any] = {
+    "whatsapp": WhatsApp,
+    "imessage": IMessage,
+    "email": Email,
+    "web": Web,
+    "mobile": Web,
+    "sms": WhatsApp,
+}
 
 
 async def deliver(outs: list[Outbound]) -> None:
