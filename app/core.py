@@ -11,14 +11,16 @@ import base64
 import logging
 import os
 import uuid
+from contextlib import nullcontext
 
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService, VertexAiSessionService
 from google.genai import types
 
 from app.agents.root import root_agent
-from app.envelope import Inbound, Outbound
-from app.harness import approvals, context as ctxmod, guard, state
+from app.envelope import Channel, Inbound, Outbound
+from app.harness import approvals, guard, state
+from app.harness import context as ctxmod
 from app.harness.approvals import ApprovalBlocked
 
 log = logging.getLogger("core")
@@ -50,6 +52,11 @@ async def handle(inb: Inbound) -> list[Outbound]:
     if not user:
         log.info("ignoring unknown user %s on %s", inb.user_id, inb.channel)
         return []
+    with approvals.turn_tracker_scope():
+        return await _handle_user(inb, user)
+
+
+async def _handle_user(inb: Inbound, user: dict) -> list[Outbound]:
     state.log_message(inb.user_id, "in", inb.text, inb.channel)
     word = inb.text.lower().strip(" .!")
 
@@ -107,6 +114,15 @@ def _user_content(inb: Inbound) -> types.Content:
 
 
 async def _run(inb: Inbound, user: dict, new_message: types.Content) -> list[Outbound]:
+    existing = approvals.get_turn_tracker()
+    scope = nullcontext(existing) if existing is not None else approvals.turn_tracker_scope()
+    with scope as tracker:
+        return await _run_with_tracker(inb, user, new_message, tracker)
+
+
+async def _run_with_tracker(
+    inb: Inbound, user: dict, new_message: types.Content, tracker: approvals.TurnTracker
+) -> list[Outbound]:
     session_id = user["session_id"]
     init_state = {"user_id": inb.user_id, "profile": user.get("profile", {}), "channel": inb.channel}
     init_state.update(ctxmod.build(user))
@@ -117,7 +133,8 @@ async def _run(inb: Inbound, user: dict, new_message: types.Content) -> list[Out
     else:
         sess.state.update(init_state)
     outs: list[Outbound] = []
-    texts, tool_calls, in_tok, out_tok, last_agent = [], 0, 0, 0, "coordinator"
+    texts: list[str] = []
+    tool_calls, in_tok, out_tok, last_agent = 0, 0, 0, "coordinator"
     try:
         async for ev in runner.run_async(user_id=inb.user_id, session_id=session_id, new_message=new_message):
             last_agent = ev.author or last_agent
@@ -126,8 +143,8 @@ async def _run(inb: Inbound, user: dict, new_message: types.Content) -> list[Out
                 out_tok += ev.usage_metadata.candidates_token_count or 0
             for fc in ev.get_function_calls():
                 if fc.name == CONFIRM_FN:
-                    orig = fc.args.get("originalFunctionCall", {})
-                    aid = state.create_approval(inb.user_id, session_id, fc.id, orig.get("name", ""), orig.get("args", {}),
+                    orig = (fc.args or {}).get("originalFunctionCall") or {}
+                    aid = state.create_approval(inb.user_id, session_id, fc.id or "", orig.get("name", ""), orig.get("args", {}),
                                                 (orig.get("args") or {}).get("summary", ""))
                     outs.append(_reply(inb, approvals.describe_for_user(orig.get("name", ""), orig.get("args") or {}),
                                        kind="approval_request", approval_id=aid))
@@ -135,11 +152,17 @@ async def _run(inb: Inbound, user: dict, new_message: types.Content) -> list[Out
                     tool_calls += 1
             if ev.is_final_response() and ev.content and ev.content.parts:
                 texts.extend(p.text for p in ev.content.parts if p.text)
+        tracker.turn_completed.set()
     except ApprovalBlocked as e:
+        tracker.blocked.set()
         outs.append(_reply(inb, str(e)))
     except Exception:
+        tracker.failed.set()
         log.exception("turn failed for %s", inb.user_id)
-        outs.append(_reply(inb, "Something broke on my side. Nothing was sent or paid. Want me to try again?"))
+        if tracker.started.is_set():
+            outs.append(_reply(inb, "Something broke on my side after starting an action. Do not retry until you verify your receipts/account to avoid duplicates."))
+        else:
+            outs.append(_reply(inb, "Something broke on my side. Nothing was sent or paid. Want me to try again?"))
     finally:
         state.log_cost(inb.user_id, session_id, in_tok, out_tok, tool_calls, (in_tok * PRICE_IN + out_tok * PRICE_OUT) / 1e6, last_agent)
 
@@ -163,14 +186,16 @@ async def run_scheduled(task: dict) -> list[Outbound]:
     inb = Inbound(user_id=user["user_id"], channel=chan, channel_address=addr,
                   text=f"{prefix} [{task['id']}]: {task['description']}. Payload: {task.get('payload')}. "
                        f"Check it now; act only if a standing rule covers it, otherwise ask the user; close the task when finished.")
-    outs = await _run(inb, user, _user_content(inb))
-    state.bump_task(task["id"], task.get("interval_min"))
-    return outs
+    with approvals.turn_tracker_scope():
+        outs = await _run(inb, user, _user_content(inb))
+        state.bump_task(task["id"], task.get("interval_min"))
+        return outs
 
 
-def _preferred_channel(user: dict) -> tuple[str, str]:
+def _preferred_channel(user: dict) -> tuple[Channel, str]:
     addrs = user.get("addresses", {})
-    for c in ("whatsapp", "imessage", "sms", "web", "mobile", "email"):
+    channels: tuple[Channel, ...] = ("whatsapp", "imessage", "sms", "web", "mobile", "email")
+    for c in channels:
         if addrs.get(c):
             return c, addrs[c]
     return "web", user["user_id"]

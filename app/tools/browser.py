@@ -53,8 +53,8 @@ def fill_form(url: str, fields: dict, summary: str, tool_context: ToolContext) -
 
 
 def pay_on_site(url: str, amount: float, currency: str, summary: str, tool_context: ToolContext, reference: str = "") -> dict:
-    """Pay a bill, toll, or fee on a public payment page using a one-time virtual card. GATED.
-    Never used inside a bank or card-issuer account.
+    """Pay a bill, toll, or fee on a public payment page. GATED.
+    Currently disabled as a stopgap until a supported per-site payment flow is implemented; returns needs_human.
 
     Args:
         url: payment page.
@@ -63,16 +63,15 @@ def pay_on_site(url: str, amount: float, currency: str, summary: str, tool_conte
         summary: one line for the approval prompt, e.g. "Pay MassDOT toll notice 4471".
         reference: notice or account number to enter.
     """
-    from app.tools import payments
-    card = payments.mint_virtual_card(tool_context.state["user_id"], amount, currency, summary)
-    if "error" in card:
-        return card
-    res = _run(tool_context.state["user_id"], "pay", url=url, amount=amount, reference=reference, card=card)
-    if res.get("outcome") == "done":
-        state.write_receipt(tool_context.state["user_id"], "payment", {"summary": summary, "amount": amount,
-                                                                       "currency": currency, "url": url,
-                                                                       "confirmation": res.get("confirmation")})
-    return res
+    del amount, currency, summary, tool_context, reference
+    return {
+        "outcome": "needs_human",
+        "reason": (
+            "Automated on-site virtual-card payments are disabled until a supported per-site payment flow is "
+            "implemented. Please complete payment directly on the site."
+        ),
+        "url": url,
+    }
 
 
 def cancel_in_portal(url: str, summary: str, tool_context: ToolContext, notes: str = "") -> dict:

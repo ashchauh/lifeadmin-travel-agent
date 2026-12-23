@@ -127,6 +127,51 @@ def test_duffel_create_order_mocked_success():
         assert res.get("live_gds") is True
 
 
+def test_duffel_create_order_uses_non_default_passenger_fields():
+    mock_offer_data = {
+        "data": {
+            "id": "off_live_54321",
+            "passengers": [{"id": "pas_0002_mock"}]
+        }
+    }
+    mock_order_data = {
+        "data": {
+            "id": "ord_duffel_7711",
+            "booking_reference": "DL77PRI",
+            "total_amount": "312.75",
+            "total_currency": "USD",
+            "documents": [{"unique_identifier": "006-77112233"}]
+        }
+    }
+
+    mock_get_resp = MagicMock()
+    mock_get_resp.json.return_value = mock_offer_data
+    mock_get_resp.raise_for_status = MagicMock()
+
+    mock_post_resp = MagicMock()
+    mock_post_resp.json.return_value = mock_order_data
+    mock_post_resp.raise_for_status = MagicMock()
+
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.return_value = mock_get_resp
+    mock_client.post.return_value = mock_post_resp
+
+    with patch.dict(os.environ, {"DUFFEL_TOKEN": "duffel_test_mock_token"}):
+        res = duffel.create_order(
+            offer_id="off_live_54321",
+            passenger_info={"given_name": "Priya", "family_name": "Nair", "email": "priya@example.org"},
+            total_amount="312.75",
+            currency="USD",
+            client=mock_client,
+        )
+        assert res["status"] == "confirmed"
+        sent_body = mock_client.post.call_args.kwargs["json"]
+        pax = sent_body["data"]["passengers"][0]
+        assert pax["given_name"] == "Priya"
+        assert pax["family_name"] == "Nair"
+        assert pax["email"] == "priya@example.org"
+
+
 @patch("app.harness.state.write_receipt")
 def test_travel_book_flight_simulation_disclaimer(mock_write_receipt):
     mock_write_receipt.return_value = "rec_test_123"
@@ -134,12 +179,13 @@ def test_travel_book_flight_simulation_disclaimer(mock_write_receipt):
     mock_tool_context = MagicMock(spec=ToolContext)
     mock_tool_context.state = {
         "user_id": "test_user_123",
-        "profile": {"name": "Alex Chen"}
+        "profile": {"name": "Priya Nair"}
     }
+    mock_tool_context.function_call_id = "fc_sim_1"
 
-    with patch.dict(os.environ, {"DUFFEL_TOKEN": ""}, clear=False):
+    with patch.dict(os.environ, {"DUFFEL_TOKEN": "", "STRIPE_SECRET_KEY": "", "ALLOW_SIMULATED_BOOKINGS": "true"}, clear=False):
         res = travel.book_flight(
-            offer_id="off_al_sfo_ord_1",
+            offer_id="off_sim_al_sfo_ord_1",
             total="245.50",
             currency="USD",
             summary="Alaska Airlines SFO-ORD",
@@ -147,15 +193,20 @@ def test_travel_book_flight_simulation_disclaimer(mock_write_receipt):
         )
         assert res["status"] == "confirmed"
         assert res["simulation_mode"] is True
+        assert res["payment_intent"] is None
         assert "SIMULATION DEMO" in res["disclaimer"]
         assert res["pnr"].startswith("K")
         assert mock_write_receipt.called
+        written = mock_write_receipt.call_args.args[2]
+        assert "amount" not in written
 
 
 @patch("app.harness.state.write_receipt")
+@patch("app.tools.payments.charge_saved_card")
 @patch("app.tools.duffel.create_order")
-def test_travel_book_flight_duffel_live(mock_create_order, mock_write_receipt):
+def test_travel_book_flight_duffel_live(mock_create_order, mock_charge, mock_write_receipt):
     mock_write_receipt.return_value = "rec_test_456"
+    mock_charge.return_value = "pi_live_777"
     mock_create_order.return_value = {
         "status": "confirmed",
         "pnr": "DL88LIVE",
@@ -169,8 +220,9 @@ def test_travel_book_flight_duffel_live(mock_create_order, mock_write_receipt):
     mock_tool_context = MagicMock(spec=ToolContext)
     mock_tool_context.state = {
         "user_id": "test_user_123",
-        "profile": {"name": "Alex Chen"}
+        "profile": {"name": "Priya Nair"}
     }
+    mock_tool_context.function_call_id = "fc_live_1"
 
     with patch.dict(os.environ, {"DUFFEL_TOKEN": "duffel_test_mock_token"}):
         res = travel.book_flight(
@@ -183,6 +235,8 @@ def test_travel_book_flight_duffel_live(mock_create_order, mock_write_receipt):
         assert res["status"] == "confirmed"
         assert res["pnr"] == "DL88LIVE"
         assert res["order_id"] == "ord_live_777"
+        assert res["payment_intent"] == "pi_live_777"
         assert res["live_gds"] is True
+        assert mock_charge.called
         assert mock_create_order.called
         assert mock_write_receipt.called
