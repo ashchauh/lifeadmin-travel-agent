@@ -24,6 +24,7 @@ ALLOWED_MEDIA_HOSTS="${ALLOWED_MEDIA_HOSTS:-}"
 CORE_SA="${CORE_SA:-}"
 CORE_ALLOW_UNAUTHENTICATED="${CORE_ALLOW_UNAUTHENTICATED:-true}"
 WORKER_CONCURRENCY="${WORKER_CONCURRENCY:-1}"
+DEPLOY_FIRESTORE_INDEXES="${DEPLOY_FIRESTORE_INDEXES:-true}"
 VPC_NETWORK="${VPC_NETWORK:-}"
 VPC_SUBNET="${VPC_SUBNET:-}"
 VPC_EGRESS="${VPC_EGRESS:-private-ranges-only}"
@@ -39,6 +40,10 @@ PUSH_WEBHOOK_URL="${PUSH_WEBHOOK_URL:-}"
 
 if [ "$CORE_ALLOW_UNAUTHENTICATED" != "true" ] && [ "$CORE_ALLOW_UNAUTHENTICATED" != "false" ]; then
   echo "Error: CORE_ALLOW_UNAUTHENTICATED must be 'true' or 'false'." >&2
+  exit 1
+fi
+if [ "$DEPLOY_FIRESTORE_INDEXES" != "true" ] && [ "$DEPLOY_FIRESTORE_INDEXES" != "false" ]; then
+  echo "Error: DEPLOY_FIRESTORE_INDEXES must be 'true' or 'false'." >&2
   exit 1
 fi
 
@@ -62,6 +67,44 @@ gcloud services enable \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   --project "$PROJECT"
+
+deploy_firestore_indexes() {
+  if [ "$DEPLOY_FIRESTORE_INDEXES" != "true" ] || [ ! -f firestore.indexes.json ]; then
+    return 0
+  fi
+  echo "--> Deploying Firestore composite indexes from firestore.indexes.json..."
+  local idx_lines idx_line cg field_args err
+  idx_lines="$(python3 - << 'PY'
+import json
+from pathlib import Path
+spec = json.loads(Path("firestore.indexes.json").read_text(encoding="utf-8"))
+for entry in spec.get("indexes", []):
+    cg = entry["collectionGroup"]
+    fields = "|".join(f"{f['fieldPath']}={f['order'].lower()}" for f in entry.get("fields", []))
+    print(f"{cg}\t{fields}")
+PY
+)"
+  while IFS=$'\t' read -r cg fields; do
+    [ -z "$cg" ] && continue
+    field_args=()
+    IFS='|' read -ra pairs <<< "$fields"
+    for pair in "${pairs[@]}"; do
+      fp="${pair%%=*}"
+      ord="${pair##*=}"
+      field_args+=(--field-config "field-path=${fp},order=${ord}")
+    done
+    if ! err=$(gcloud firestore indexes composite create --project "$PROJECT" --collection-group "$cg" "${field_args[@]}" --async 2>&1); then
+      if printf '%s' "$err" | grep -qiE 'already exists|ALREADY_EXISTS'; then
+        echo "    index already exists for $cg ($fields)"
+      else
+        echo "$err" >&2
+        return 1
+      fi
+    fi
+  done <<< "$idx_lines"
+}
+
+deploy_firestore_indexes
 
 # 2. Provision GCS Bucket for Persistent Browser Profiles (if not exists)
 echo "--> Verifying GCS persistent profile bucket..."

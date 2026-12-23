@@ -471,7 +471,7 @@ def test_scheduler_tick_fail_closed_api_key_or_oidc(monkeypatch):
     monkeypatch.setenv("SCHEDULER_SA_EMAIL", "Sched@Proj.iam.gserviceaccount.com")
     seen_skew.clear()
     r_ok = client.post("/scheduler/tick", headers={"Authorization": "Bearer jwt"})
-    assert r_ok.status_code == 200 and r_ok.json() == {"ran": 0}
+    assert r_ok.status_code == 200 and r_ok.json() == {"ran": 0, "failed": 0}
     assert seen_skew == [10]
 
     # 5. TransportError -> 503; GoogleAuthError / wrong email / email_verified=False / wrong aud -> 401.
