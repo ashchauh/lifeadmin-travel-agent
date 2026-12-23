@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir fastapi uvicorn playwright && \
     playwright install --with-deps chromium
 
-COPY browser_worker.py .
+COPY browser_worker.py security.py ./
 
 ENV PORT=9090
 ENV PROFILE_DIR=/mnt/profiles

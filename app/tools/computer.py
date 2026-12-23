@@ -29,7 +29,7 @@ from google.adk.tools.computer_use.base_computer import (
 from google.adk.tools.tool_context import ToolContext
 from playwright.async_api import Browser, Page, async_playwright
 
-from app.harness import approvals, state
+from app.harness import approvals, state, url_guard
 from app.harness.approvals import ApprovalBlocked
 
 PROFILE_DIR = os.environ.get("PROFILE_DIR", "/tmp/profiles")
@@ -85,18 +85,36 @@ class PlaywrightComputer(BaseComputer):
         self.page: Page | None = None
         self.last_url = ""
         self.checkout_flagged = False
+        self._last_nav_req_url = ""
+        self._last_nav_final_url = ""
 
     def _require_page(self) -> Page:
         if self.page is None:
             raise RuntimeError("Browser page is not initialized.")
         return self.page
 
+    def _record_main_nav(self, req_url: str, final_url: str) -> None:
+        self._last_nav_req_url = req_url
+        self._last_nav_final_url = final_url
+
+    def _effective_url(self, page_url: str) -> str:
+        if self._last_nav_req_url and page_url.split("#", 1)[0] == self._last_nav_req_url.split("#", 1)[0]:
+            return self._last_nav_final_url
+        return page_url
+
     async def initialize(self) -> None:
+        profile_dir = url_guard.safe_profile_dir(PROFILE_DIR, self.user_id)
+        self._last_nav_req_url = ""
+        self._last_nav_final_url = ""
         self._pw = await async_playwright().start()
         ctx = await self._pw.chromium.launch_persistent_context(
-            f"{PROFILE_DIR}/{self.user_id}", headless=os.environ.get("HEADLESS", "true") == "true",
-            viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]})
+            profile_dir,
+            headless=os.environ.get("HEADLESS", "true") == "true",
+            viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]},
+            service_workers="block",
+        )
         self.page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        await ctx.route("**/*", url_guard.make_ssrf_route_handler(ctx, self.page, on_main_nav=self._record_main_nav))
 
     async def close(self) -> None:
         if self._pw:
@@ -113,16 +131,30 @@ class PlaywrightComputer(BaseComputer):
 
     async def _state(self) -> ComputerState:
         page = self._require_page()
-        self.last_url = page.url
-        self.checkout_flagged = bool(CHECKOUT_MARKERS.search(self.last_url)) or bool(
-            CHECKOUT_MARKERS.search(await page.title()))
+        page_url = page.url or ""
+        self.last_url = self._effective_url(page_url)
+        title = await page.title()
+        self.checkout_flagged = (
+            bool(CHECKOUT_MARKERS.search(self.last_url))
+            or bool(CHECKOUT_MARKERS.search(page_url))
+            or bool(CHECKOUT_MARKERS.search(title))
+        )
         return ComputerState(screenshot=await page.screenshot(type="png"), url=self.last_url)
 
     async def open_web_browser(self) -> ComputerState:
         return await self._state()
 
     async def navigate(self, url: str) -> ComputerState:
-        await self._require_page().goto(url, wait_until="domcontentloaded", timeout=45000)
+        validated_url = await asyncio.to_thread(url_guard.validate_public_http_url, url)
+        page = self._require_page()
+        self._last_nav_req_url = ""
+        self._last_nav_final_url = ""
+        await page.goto(validated_url, wait_until="domcontentloaded", timeout=45000)
+        page_url = page.url or ""
+        effective_url = self._effective_url(page_url)
+        await asyncio.to_thread(url_guard.validate_public_http_url, effective_url)
+        if page_url != effective_url:
+            await asyncio.to_thread(url_guard.validate_public_http_url, page_url)
         return await self._state()
 
     async def click_at(self, x: int, y: int) -> ComputerState:
