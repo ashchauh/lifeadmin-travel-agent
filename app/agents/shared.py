@@ -11,8 +11,8 @@ from app.harness.approvals import gated_tool
 from app.tools import browser, google_workspace as gw, memory_tools as mem, messaging, places, tasks, travel, weather
 
 
-MODEL = os.environ.get("MODEL", "gemini-2.5-flash")
-SMART_MODEL = os.environ.get("SMART_MODEL", "gemini-2.5-pro")
+MODEL = os.environ.get("MODEL", "gemini-3.5-flash")
+SMART_MODEL = os.environ.get("SMART_MODEL", "gemini-3.8-flash")
 
 HOUSE_RULES = """
 House rules, always:

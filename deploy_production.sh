@@ -85,7 +85,7 @@ gcloud run deploy "$CORE_SVC" \
   --concurrency 20 \
   --timeout 300 \
   --no-cpu-throttling \
-  --set-env-vars "GOOGLE_CLOUD_PROJECT=$PROJECT,GOOGLE_CLOUD_LOCATION=$REGION,GOOGLE_GENAI_USE_VERTEXAI=TRUE,MODEL=${MODEL:-gemini-2.5-flash},SMART_MODEL=${SMART_MODEL:-gemini-2.5-pro},AGENT_ENGINE_ID=${AGENT_ENGINE_ID:-},BROWSER_WORKER_URL=$WORKER_URL" \
+  --set-env-vars "GOOGLE_CLOUD_PROJECT=$PROJECT,GOOGLE_CLOUD_LOCATION=$REGION,GOOGLE_GENAI_USE_VERTEXAI=TRUE,MODEL=${MODEL:-gemini-3.5-flash},SMART_MODEL=${SMART_MODEL:-gemini-3.8-flash},COMPUTER_USE_MODEL=${COMPUTER_USE_MODEL:-gemini-3.8-flash},AGENT_ENGINE_ID=${AGENT_ENGINE_ID:-},BROWSER_WORKER_URL=$WORKER_URL" \
   --set-secrets "$SECRETS"
 
 CORE_URL=$(gcloud run services describe "$CORE_SVC" --region "$REGION" --project "$PROJECT" --format='value(status.url)')

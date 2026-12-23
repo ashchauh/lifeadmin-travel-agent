@@ -14,19 +14,64 @@ Two layers of safety, not one:
      purchase or submission step the model did not flag.
 Both land as an `adk_request_confirmation` event and resume the same way as any other gated tool.
 """
+import asyncio
 import os
 import re
-from typing import Literal
+import weakref
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal
 
-from google.adk.tools.computer_use.base_computer import BaseComputer, ComputerEnvironment, ComputerState
+from google.adk.tools.computer_use.base_computer import (
+    BaseComputer,
+    ComputerEnvironment,
+    ComputerState,
+)
 from google.adk.tools.tool_context import ToolContext
 from playwright.async_api import Browser, Page, async_playwright
+
+from app.harness import approvals, state
+from app.harness.approvals import ApprovalBlocked
 
 PROFILE_DIR = os.environ.get("PROFILE_DIR", "/tmp/profiles")
 VIEWPORT = (1280, 800)
 
 CHECKOUT_MARKERS = re.compile(
     r"(checkout|payment|billing|purchase|place[-_ ]?order|confirm[-_ ]?order|review[-_ ]?order|pay[-_ ]?now)", re.I)
+
+READ_ONLY_COMPUTER_ACTIONS = frozenset({
+    "open_web_browser",
+    "current_state",
+    "take_screenshot",
+    "scroll_document",
+    "scroll_at",
+    "scroll",
+    "wait",
+    "wait_5_seconds",
+})
+
+
+def check_webnav_policy(user_id: str | None) -> None:
+    """Fail-closed check of global kill switch and user pause flags."""
+    try:
+        cfg = state.config()
+    except Exception as exc:
+        raise ApprovalBlocked("Unable to verify safety policy; actions are paused right now.") from exc
+    if not isinstance(cfg, dict):
+        raise ApprovalBlocked("Unable to verify safety policy; actions are paused right now.")
+    if cfg.get("kill_switch"):
+        raise ApprovalBlocked("Actions are paused right now.")
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ApprovalBlocked("Missing user identity; actions are paused.")
+    try:
+        user = state.get_user(user_id)
+    except Exception as exc:
+        raise ApprovalBlocked("Unable to verify account status; actions are paused right now.") from exc
+    if not isinstance(user, dict):
+        raise ApprovalBlocked("Account not found; actions are paused.")
+    if user.get("admin_paused"):
+        raise ApprovalBlocked("Your account has been paused by an administrator.")
+    if user.get("paused"):
+        raise ApprovalBlocked("Your account is paused.")
 
 
 class PlaywrightComputer(BaseComputer):
@@ -35,11 +80,16 @@ class PlaywrightComputer(BaseComputer):
 
     def __init__(self, user_id: str):
         self.user_id = user_id
-        self._pw = None
+        self._pw: Any = None
         self._browser: Browser | None = None
         self.page: Page | None = None
         self.last_url = ""
         self.checkout_flagged = False
+
+    def _require_page(self) -> Page:
+        if self.page is None:
+            raise RuntimeError("Browser page is not initialized.")
+        return self.page
 
     async def initialize(self) -> None:
         self._pw = await async_playwright().start()
@@ -62,83 +112,198 @@ class PlaywrightComputer(BaseComputer):
         return await self._state()
 
     async def _state(self) -> ComputerState:
-        self.last_url = self.page.url
+        page = self._require_page()
+        self.last_url = page.url
         self.checkout_flagged = bool(CHECKOUT_MARKERS.search(self.last_url)) or bool(
-            CHECKOUT_MARKERS.search(await self.page.title()))
-        return ComputerState(screenshot=await self.page.screenshot(type="png"), url=self.last_url)
+            CHECKOUT_MARKERS.search(await page.title()))
+        return ComputerState(screenshot=await page.screenshot(type="png"), url=self.last_url)
 
     async def open_web_browser(self) -> ComputerState:
         return await self._state()
 
     async def navigate(self, url: str) -> ComputerState:
-        await self.page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        await self._require_page().goto(url, wait_until="domcontentloaded", timeout=45000)
         return await self._state()
 
     async def click_at(self, x: int, y: int) -> ComputerState:
-        await self.page.mouse.click(x, y)
+        await self._require_page().mouse.click(x, y)
         return await self._state()
 
     async def hover_at(self, x: int, y: int) -> ComputerState:
-        await self.page.mouse.move(x, y)
+        await self._require_page().mouse.move(x, y)
         return await self._state()
 
     async def type_text_at(self, x: int, y: int, text: str, press_enter: bool = True,
                            clear_before_typing: bool = True) -> ComputerState:
-        await self.page.mouse.click(x, y)
+        page = self._require_page()
+        await page.mouse.click(x, y)
         if clear_before_typing:
-            await self.page.keyboard.press("Control+A")
-        await self.page.keyboard.type(text)
+            await page.keyboard.press("Control+A")
+        await page.keyboard.type(text)
         if press_enter:
-            await self.page.keyboard.press("Enter")
+            await page.keyboard.press("Enter")
         return await self._state()
 
     async def scroll_document(self, direction: Literal["up", "down", "left", "right"]) -> ComputerState:
         dx, dy = {"up": (0, -600), "down": (0, 600), "left": (-600, 0), "right": (600, 0)}[direction]
-        await self.page.mouse.wheel(dx, dy)
+        await self._require_page().mouse.wheel(dx, dy)
         return await self._state()
 
     async def scroll_at(self, x: int, y: int, direction: Literal["up", "down", "left", "right"], magnitude: int) -> ComputerState:
         dx, dy = {"up": (0, -magnitude), "down": (0, magnitude), "left": (-magnitude, 0), "right": (magnitude, 0)}[direction]
-        await self.page.mouse.move(x, y)
-        await self.page.mouse.wheel(dx, dy)
+        page = self._require_page()
+        await page.mouse.move(x, y)
+        await page.mouse.wheel(dx, dy)
         return await self._state()
 
     async def wait(self, seconds: int) -> ComputerState:
-        await self.page.wait_for_timeout(min(seconds, 10) * 1000)
+        await self._require_page().wait_for_timeout(min(seconds, 10) * 1000)
         return await self._state()
 
     async def go_back(self) -> ComputerState:
-        await self.page.go_back(); return await self._state()
+        await self._require_page().go_back()
+        return await self._state()
 
     async def go_forward(self) -> ComputerState:
-        await self.page.go_forward(); return await self._state()
+        await self._require_page().go_forward()
+        return await self._state()
 
     async def search(self) -> ComputerState:
-        await self.page.goto("https://www.google.com"); return await self._state()
+        await self._require_page().goto("https://www.google.com")
+        return await self._state()
 
     async def key_combination(self, keys: list[str]) -> ComputerState:
-        await self.page.keyboard.press("+".join(keys)); return await self._state()
+        await self._require_page().keyboard.press("+".join(keys))
+        return await self._state()
 
     async def drag_and_drop(self, x: int, y: int, destination_x: int, destination_y: int) -> ComputerState:
-        await self.page.mouse.move(x, y); await self.page.mouse.down()
-        await self.page.mouse.move(destination_x, destination_y); await self.page.mouse.up()
+        page = self._require_page()
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(destination_x, destination_y)
+        await page.mouse.up()
         return await self._state()
 
 
-async def checkout_backstop(*, tool, args: dict, tool_context: ToolContext) -> dict | None:
-    """before_tool_callback: force a pause on checkout-like pages even if Gemini did not flag the action,
-    for any action that changes the page (click, type+enter, key combination). Return None to proceed
-    unmodified; returning a dict short-circuits the tool call with that as the "response"."""
-    if tool.name not in ("click_at", "type_text_at", "key_combination", "drag_and_drop"):
+_COMPUTER_LOCKS: weakref.WeakKeyDictionary[
+    Any, weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_computer_lock(computer: Any) -> asyncio.Lock:
+    """Return a per-(computer, event-loop) asyncio.Lock without retaining closed instances or loops."""
+    loop = asyncio.get_running_loop()
+    per_loop = _COMPUTER_LOCKS.get(computer)
+    if per_loop is None:
+        per_loop = weakref.WeakKeyDictionary()
+        _COMPUTER_LOCKS[computer] = per_loop
+    lock = per_loop.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[loop] = lock
+    return lock
+
+
+def _needs_model_safety_confirmation(args: dict[str, Any] | None, conf: Any) -> bool:
+    if conf is not None:
+        return False
+    safety_decision = (args or {}).get("safety_decision")
+    return isinstance(safety_decision, dict) and safety_decision.get("decision") == "require_confirmation"
+
+
+def evaluate_computer_gate(
+    *,
+    tool_name: str,
+    args: dict[str, Any] | None,
+    tool_context: ToolContext,
+    non_computer_tools: frozenset[str] = frozenset(),
+    mark_started: bool = True,
+) -> dict[str, Any] | None:
+    """Evaluate decline, fail-closed policy, allowlist, and checkout confirmation for one tool call."""
+    tracker = approvals.get_turn_tracker()
+    conf = getattr(tool_context, "tool_confirmation", None)
+    if (tracker is not None and tracker.declining.is_set()) or (conf is not None and conf.confirmed is False):
+        return {"error": "This step was not approved."}
+
+    try:
+        check_webnav_policy(tool_context.state.get("user_id"))
+    except ApprovalBlocked as exc:
+        return {"error": str(exc)}
+
+    if tool_name in non_computer_tools:
         return None
-    computer: PlaywrightComputer = tool_context.state.get("_computer")
-    if not computer or not computer.checkout_flagged:
+
+    computer = tool_context.state.get("_computer")
+    if computer is None:
+        return {"error": "Browser session is not initialized."}
+
+    if tool_name in READ_ONLY_COMPUTER_ACTIONS:
         return None
-    if tool_context.tool_confirmation and tool_context.tool_confirmation.confirmed:
-        return None  # already approved this call
-    if not tool_context.tool_confirmation:
+
+    if getattr(computer, "checkout_flagged", True) and not (conf is not None and conf.confirmed is True):
+        last_url = getattr(computer, "last_url", "") or "(unknown URL)"
         tool_context.request_confirmation(
-            hint=f"This looks like a checkout or payment step on {computer.last_url}. Confirm before continuing.")
+            hint=f"This looks like a checkout or payment step on {last_url}. Confirm before continuing.")
         tool_context.actions.skip_summarization = True
         return {"error": "This step is on a checkout or payment page and needs confirmation."}
-    return {"error": "This step was not approved."}
+
+    if mark_started and not _needs_model_safety_confirmation(args, conf):
+        approvals.mark_side_effect_started()
+    return None
+
+
+def wrap_serialized_computer_tool(tool: Any, expected_computer: Any = None) -> Any:
+    """Wrap a ComputerUseTool.run_async in place so gate evaluation and execution serialize per computer."""
+    if getattr(tool, "_lifeadmin_serialized", False):
+        return tool
+    orig_run = tool.run_async
+
+    async def _guarded_run(*, args: dict[str, Any], tool_context: ToolContext) -> Any:
+        tool_name = getattr(tool, "name", "")
+        current = tool_context.state.get("_computer")
+        if current is None:
+            return evaluate_computer_gate(
+                tool_name=tool_name,
+                args=args,
+                tool_context=tool_context,
+                mark_started=True,
+            )
+        target = expected_computer if expected_computer is not None else current
+        async with _get_computer_lock(target):
+            if tool_context.state.get("_computer") is not target:
+                return {"error": "Browser session changed during execution."}
+            blocked = evaluate_computer_gate(
+                tool_name=tool_name,
+                args=args,
+                tool_context=tool_context,
+                mark_started=True,
+            )
+            if blocked is not None:
+                return blocked
+            return await orig_run(args=args, tool_context=tool_context)
+
+    tool.run_async = _guarded_run
+    tool._lifeadmin_serialized = True
+    return tool
+
+
+def make_checkout_backstop(
+    non_computer_tools: frozenset[str],
+) -> Callable[..., Awaitable[dict[str, Any] | None]]:
+    """Build a before_tool_callback enforcing fail-closed policy and a read-only allowlist on checkout pages."""
+    allowed_non_computer = frozenset(non_computer_tools)
+
+    async def _backstop(*, tool: Any, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
+        return evaluate_computer_gate(
+            tool_name=getattr(tool, "name", ""),
+            args=args,
+            tool_context=tool_context,
+            non_computer_tools=allowed_non_computer,
+            mark_started=not getattr(tool, "_lifeadmin_serialized", False),
+        )
+
+    return _backstop
+
+
+# Minimal legacy alias retained for direct imports; webnav binds make_checkout_backstop with its full tool set.
+checkout_backstop = make_checkout_backstop(frozenset({"transfer_to_agent"}))
