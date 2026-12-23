@@ -519,10 +519,11 @@ def test_spent_today_converts_non_usd_receipts_and_fails_closed(monkeypatch, mis
 
 
 def test_run_scheduled_bumps_task_when_log_cost_fails(monkeypatch):
+    monkeypatch.setattr(state, "config", lambda: {"kill_switch": False})
     monkeypatch.setattr(
         state,
         "get_user",
-        lambda uid: {"user_id": uid, "session_id": "sess-1", "addresses": {"web": "u1"}, "profile": {}},
+        lambda uid: {"user_id": uid, "session_id": "sess-1", "addresses": {"web": "u1"}, "profile": {}, "consented": True},
     )
     monkeypatch.setattr(core, "session_service", InMemorySessionService())
     monkeypatch.setattr(core.ctxmod, "build", lambda _u: {})

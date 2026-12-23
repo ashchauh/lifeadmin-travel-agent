@@ -1,6 +1,6 @@
 """Per-turn context bundle: who the user is, what is open, and the world around them (time, weather,
-location). Loaded once per turn by the root agent's before_agent_callback into session state, so every
-specialist sees the same picture without each one re-fetching."""
+location). Built once per turn in core.py and persisted via session state_delta."""
+import asyncio
 import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -41,13 +41,15 @@ def build(user: dict) -> dict:
 
 
 async def load_into_state(callback_context: CallbackContext) -> None:
-    """before_agent_callback for the root agent."""
+    """Fallback callback if context bundle was not pre-loaded in session state."""
+    if callback_context.state.get("local_time"):
+        return
     user_id = callback_context.state.get("user_id")
     if not user_id:
         return
-    user = state.get_user(user_id)
+    user = await asyncio.to_thread(state.get_user, user_id)
     if user:
-        callback_context.state.update(build(user))
+        callback_context.state.update(await asyncio.to_thread(build, user))
 
 
 def render(bundle: dict) -> str:

@@ -13,10 +13,12 @@ import binascii
 import logging
 import os
 import urllib.parse
+import uuid
 from contextlib import nullcontext
 from typing import Literal
 
 import httpx
+from google.adk.events import Event, EventActions
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService, VertexAiSessionService
 from google.genai import types
@@ -31,9 +33,27 @@ log = logging.getLogger("core")
 APP_NAME = "lifeadmin"
 CONFIRM_FN = "adk_request_confirmation"
 
-_engine = os.environ.get("AGENT_ENGINE_ID")
-session_service = (VertexAiSessionService(project=os.environ["GOOGLE_CLOUD_PROJECT"], location=os.environ["GOOGLE_CLOUD_LOCATION"],
-                                          agent_engine_id=_engine) if _engine else InMemorySessionService())
+_IN_PROCESS_WEBNAV_ACTIVE = True
+
+
+def build_session_service():
+    """Return configured ADK SessionService, blocking VertexAiSessionService until remote webnav (Wave 3 M6)."""
+    engine = (os.environ.get("AGENT_ENGINE_ID") or "").strip()
+    if not engine:
+        return InMemorySessionService()
+    if _IN_PROCESS_WEBNAV_ACTIVE:
+        raise RuntimeError(
+            "AGENT_ENGINE_ID (VertexAiSessionService) cannot be enabled while in-process "
+            "_computer webnav handles are active in session state; complete Wave 3 M6 first."
+        )
+    project = (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+    location = (os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip()
+    if not project or not location:
+        raise RuntimeError("GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION must be set when AGENT_ENGINE_ID is enabled.")
+    return VertexAiSessionService(project=project, location=location, agent_engine_id=engine)
+
+
+session_service = build_session_service()
 runner = Runner(agent=root_agent, app_name=APP_NAME, session_service=session_service)
 
 PRICE_IN = float(os.environ.get("PRICE_PER_M_INPUT", "0.30"))
@@ -335,14 +355,38 @@ async def _run_with_tracker(
     inb: Inbound, user: dict, new_message: types.Content, tracker: approvals.TurnTracker
 ) -> list[Outbound]:
     session_id = user["session_id"]
-    init_state = {"user_id": inb.user_id, "profile": user.get("profile", {}), "channel": inb.channel}
-    init_state.update(ctxmod.build(user))
+    bundle = await asyncio.to_thread(ctxmod.build, user)
+    init_state = dict(bundle) if isinstance(bundle, dict) else {}
+    init_state.update({
+        "user_id": inb.user_id,
+        "profile": init_state.get("profile", user.get("profile", {})),
+        "channel": inb.channel,
+        "sender_verified": bool(inb.sender_verified),
+    })
     sess = await session_service.get_session(app_name=APP_NAME, user_id=inb.user_id, session_id=session_id)
     if sess is None:
-        await session_service.create_session(app_name=APP_NAME, user_id=inb.user_id, session_id=session_id,
-                                             state=init_state)
+        sess = await session_service.create_session(
+            app_name=APP_NAME,
+            user_id=inb.user_id,
+            session_id=session_id,
+            state=init_state,
+        )
+        created_sid = getattr(sess, "id", None) if sess is not None else None
+        if isinstance(created_sid, str) and created_sid and created_sid != session_id:
+            session_id = created_sid
+            try:
+                state.update_user(inb.user_id, session_id=session_id)
+            except Exception:
+                log.warning("Failed to persist reassigned session_id for user %s", inb.user_id, exc_info=True)
     else:
-        sess.state.update(init_state)
+        await session_service.append_event(
+            session=sess,
+            event=Event(
+                invocation_id=f"turn-ctx-{uuid.uuid4().hex[:12]}",
+                author="user",
+                actions=EventActions(state_delta=init_state),
+            ),
+        )
     outs: list[Outbound] = []
     texts: list[str] = []
     tool_calls, in_tok, out_tok, last_agent = 0, 0, 0, "coordinator"
@@ -412,9 +456,16 @@ async def _run_with_tracker(
 
 async def run_scheduled(task: dict) -> list[Outbound]:
     """Wake the agent for a due hold or watch. Sent as a synthetic message on the user's preferred channel."""
+    cfg = state.config()
+    if not isinstance(cfg, dict) or cfg.get("kill_switch"):
+        log.info("Skipping scheduled task %s because config is missing or kill_switch is enabled.", task.get("id"))
+        return []
     user = state.get_user(task["user_id"])
     if not user:
         state.close_task(task["id"], "orphaned")
+        return []
+    if not user.get("consented") or user.get("admin_paused") or user.get("paused"):
+        log.info("Skipping scheduled task %s for inactive/unconsented user %s.", task.get("id"), task.get("user_id"))
         return []
     chan, addr = _preferred_channel(user)
     prefix = "WATCH DUE" if task["kind"] == "watch" else "HOLD DUE"

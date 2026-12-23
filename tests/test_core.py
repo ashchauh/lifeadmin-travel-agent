@@ -779,9 +779,10 @@ def test_attachment_url_redirects_auth_stripping_and_b64_size_cap(monkeypatch):
     assert content_inv_b64.parts[1].text == "[attachment rejected: invalid base64]"
 
     # 7. run_scheduled awaits _user_content and executes _run cleanly.
-    sched_user = {"user_id": "u1", "addresses": {"web": "u1"}, "session_id": "s_sched", "profile": {}}
+    sched_user = {"user_id": "u1", "addresses": {"web": "u1"}, "session_id": "s_sched", "profile": {}, "consented": True}
     seen_sched: list[types.Content] = []
     bumped: list[tuple] = []
+    monkeypatch.setattr(core.state, "config", lambda: {"kill_switch": False})
     monkeypatch.setattr(core.state, "get_user", lambda u: sched_user if u == "u1" else None)
     monkeypatch.setattr(core.state, "bump_task", lambda tid, iv: bumped.append((tid, iv)))
 

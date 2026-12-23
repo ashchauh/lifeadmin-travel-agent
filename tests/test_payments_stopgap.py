@@ -568,6 +568,7 @@ def test_gated_tool_wrapper_and_turn_tracker_reset_across_sequential_turns(monke
 
         svc = InMemorySessionService()
         monkeypatch.setattr(core, "session_service", svc)
+        monkeypatch.setattr(core.state, "config", lambda: {"kill_switch": False})
         monkeypatch.setattr(core.state, "log_message", lambda *a, **k: None)
         monkeypatch.setattr(core.state, "bump_task", lambda *a, **k: None)
         monkeypatch.setattr(core.state, "log_cost", lambda *a, **k: None)

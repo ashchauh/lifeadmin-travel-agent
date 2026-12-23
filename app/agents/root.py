@@ -1,12 +1,17 @@
 """The coordinator. It reads the request, loads the context bundle, and hands off to one specialist via ADK's
 built-in transfer. It also handles small talk, 'what do you know about me', and multi-part requests by working
 through them one specialist at a time."""
-from google.adk.agents import LlmAgent
+from collections.abc import Callable
+from typing import Any
+
+from google.adk.agents import BaseAgent, LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
+from google.adk.tools import BaseTool
+from google.adk.tools.base_toolset import BaseToolset
 
 from app.agents import specialists
 from app.agents.webnav import webnav_agent
-from app.agents.shared import CONTEXT_TOOLS, HOUSE_RULES, MEMORY_TOOLS, MODEL, SEARCH_TOOLS, TASK_TOOLS
+from app.agents.shared import CONTEXT_TOOLS, HOUSE_RULES, MEMORY_TOOLS, MODEL, TASK_TOOLS
 from app.harness import context as ctxmod
 
 
@@ -59,13 +64,15 @@ Small talk: one friendly line, then ask what needs doing.
 """
 
 
+_ROOT_TOOLS: list[Callable[..., Any] | BaseTool | BaseToolset] = [*MEMORY_TOOLS, *TASK_TOOLS, *CONTEXT_TOOLS]
+_ROOT_SUB_AGENTS: list[BaseAgent] = [*specialists.ALL, webnav_agent]
+
 root_agent = LlmAgent(
     name="coordinator", model=MODEL,
     description="Routes each request to the right specialist and keeps the conversation coherent.",
     instruction=_instruction,
-    before_agent_callback=ctxmod.load_into_state,
-    tools=MEMORY_TOOLS + TASK_TOOLS + CONTEXT_TOOLS,
-    sub_agents=specialists.ALL + [webnav_agent],
+    tools=_ROOT_TOOLS,
+    sub_agents=_ROOT_SUB_AGENTS,
 )
 
 
