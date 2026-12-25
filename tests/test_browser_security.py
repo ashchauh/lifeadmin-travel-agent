@@ -47,10 +47,21 @@ def _make_route(
     route = NS(
         request=req,
         abort=AsyncMock(),
+        continue_=AsyncMock(),
         fulfill=AsyncMock(),
         fetch=AsyncMock(side_effect=fetch_side_effect),
     )
     return route
+
+
+def _assert_proxy_routes(allowed, blocked):
+    allowed.continue_.assert_awaited_once_with()
+    allowed.abort.assert_not_awaited()
+    blocked.abort.assert_awaited_once_with("blockedbyclient")
+    blocked.continue_.assert_not_awaited()
+    for route in (allowed, blocked):
+        route.fetch.assert_not_awaited()
+        route.fulfill.assert_not_awaited()
 
 
 def test_worker_rejects_missing_empty_or_wrong_secret(monkeypatch):
@@ -242,6 +253,7 @@ def test_url_guard_allows_public_https_and_matches_worker_security_parity(monkey
 
 @pytest.mark.parametrize("impl", ["worker", "computer"])
 def test_ctx_route_blocks_subresource_ssrf_and_redirect_chains(monkeypatch, impl):
+    """Both modules still expose the legacy manual redirect handler for compatibility."""
     fake_dns = _mock_dns_factory(
         {
             "example.com": ["93.184.216.34"],
@@ -253,28 +265,15 @@ def test_ctx_route_blocks_subresource_ssrf_and_redirect_chains(monkeypatch, impl
 
     async def exercise():
         main_frame = object()
-        page = NS(
-            main_frame=main_frame,
-            url="http://example.com/start",
-            title=AsyncMock(return_value="Order"),
-            screenshot=AsyncMock(return_value=b"\x89PNG"),
-        )
+        page = NS(main_frame=main_frame)
         nav_records: list[tuple[str, str]] = []
-        comp = computer.PlaywrightComputer("u_ssrf")
-        comp.page = page  # type: ignore[assignment]
+
+        def _record_nav(request_url, final_url):
+            nav_records.append((request_url, final_url))
 
         def _build_handler(ctx_obj):
-            if impl == "worker":
-                return security.make_ssrf_route_handler(
-                    ctx_obj,
-                    page,
-                    on_main_nav=lambda req_u, fin_u: nav_records.append((req_u, fin_u)),
-                )
-            return url_guard.make_ssrf_route_handler(
-                ctx_obj,
-                page,
-                on_main_nav=comp._record_main_nav,
-            )
+            api = security if impl == "worker" else url_guard
+            return api.make_ssrf_route_handler(ctx_obj, page, on_main_nav=_record_nav)
 
         # (a) Private subresource aborted before route.fetch is ever called.
         ctx_a = NS(request=NS(fetch=AsyncMock()))
@@ -356,6 +355,7 @@ def test_ctx_route_blocks_subresource_ssrf_and_redirect_chains(monkeypatch, impl
                 "Host": "example.com",
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Content-Length": "7",
+                "Cookie": "sid=same-origin",
                 "Authorization": "Bearer keep-same-origin",
             },
             post_data_buffer=b"item=42",
@@ -370,18 +370,13 @@ def test_ctx_route_blocks_subresource_ssrf_and_redirect_chains(monkeypatch, impl
         assert "data" not in post_hop_calls[0][1]
         assert "content-length" not in post_hop_calls[0][1]["headers"]
         assert "content-type" not in post_hop_calls[0][1]["headers"]
-        # Same origin after default-port normalization (http :80 == http default) retains Authorization.
+        # Same origin after default-port normalization (http :80 == http default) retains Authorization and Cookie.
         assert post_hop_calls[0][1]["headers"].get("authorization") == "Bearer keep-same-origin"
+        assert post_hop_calls[0][1]["headers"].get("cookie") == "sid=same-origin"
         route_d.fulfill.assert_awaited_once_with(response=final_resp)
         route_d.abort.assert_not_awaited()
 
-        if impl == "worker":
-            assert nav_records == [("http://example.com/start", "http://example.com:80/checkout")]
-        else:
-            st = await comp._state()
-            assert st.url == "http://example.com:80/checkout"
-            assert comp.last_url == "http://example.com:80/checkout"
-            assert comp.checkout_flagged is True
+        assert nav_records == [("http://example.com/start", "http://example.com:80/checkout")]
 
         # (e) 302 with missing Location aborts.
         ctx_e = NS(request=NS(fetch=AsyncMock()))
@@ -522,6 +517,9 @@ def test_ctx_route_blocks_subresource_ssrf_and_redirect_chains(monkeypatch, impl
 
 def test_worker_run_returns_tracked_final_url_and_blocks_ssrf_url(monkeypatch, tmp_path):
     monkeypatch.setenv("WORKER_SHARED_SECRET", "worker-sec")
+    monkeypatch.setenv("PROFILE_LOCK_MODE", "local")
+    monkeypatch.setenv("PROFILE_LOCK_WAIT_SECONDS", "1")
+    monkeypatch.delenv("K_SERVICE", raising=False)
     monkeypatch.setattr(browser_worker, "PROFILES", str(tmp_path))
     fake_dns = _mock_dns_factory({"example.com": ["93.184.216.34"]})
     monkeypatch.setattr(security.socket, "getaddrinfo", fake_dns)
@@ -535,51 +533,60 @@ def test_worker_run_returns_tracked_final_url_and_blocks_ssrf_url(monkeypatch, t
     )
     assert bad.status_code == 400
 
-    # Successful redirect updates final_url in both reason and url fields
+    # Successful direct proxy navigation updates page.url and returns it in both reason and url fields
     main_frame = object()
-    installed_handlers: list = []
+    installed_routes: list = []
+    installed_ws: list = []
+    allowed = _make_route("https://example.com/start", frame=main_frame)
+    blocked = _make_route("http://127.0.0.1/internal", is_nav=False, frame=main_frame)
 
     class _FakePage:
         def __init__(self):
             self.main_frame = main_frame
-            # Chromium preserves #fragment on page.url even though HTTP route.request.url strips it.
             self.url = "https://example.com/start#step1"
 
         async def goto(self, _url, **_kw):
-            route = _make_route(
-                "https://example.com/start",
-                is_nav=True,
-                frame=main_frame,
-                fetch_side_effect=[NS(status=302, headers={"Location": "https://example.com/portal/cancel"})],
-            )
-            await installed_handlers[0](route)
+            await installed_routes[0](allowed)
+            await installed_routes[0](blocked)
+            self.url = "https://example.com/portal/cancel"
+            return NS(ok=True)
 
         async def inner_text(self, _selector):
             return "Cancel subscription"
 
     fake_page = _FakePage()
     fake_ctx = NS(
-        route=AsyncMock(side_effect=lambda _pat, fn: installed_handlers.append(fn)),
+        route=AsyncMock(side_effect=lambda _pat, fn: installed_routes.append(fn)),
+        route_web_socket=AsyncMock(side_effect=lambda _pat, fn: installed_ws.append(fn)),
         request=NS(fetch=AsyncMock(return_value=NS(status=200, headers={}))),
         close=AsyncMock(),
     )
     fake_pw = NS(stop=AsyncMock())
+    seen_proxy_urls: list[str | None] = []
 
-    async def _fake_page(uid: str):
+    async def _fake_page(uid: str, *, proxy_url: str | None = None):
         assert uid == "u_alice"
+        seen_proxy_urls.append(proxy_url)
         return fake_pw, fake_ctx, fake_page
 
     monkeypatch.setattr(browser_worker, "_page", _fake_page)
-    res = client.post(
-        "/run",
-        json={"user_id": "u_alice", "action": "cancel", "url": "https://example.com/start#step1"},
-        headers={"X-Worker-Secret": "worker-sec"},
-    )
+    with TestClient(browser_worker.app) as client:
+        res = client.post(
+            "/run",
+            json={"user_id": "u_alice", "action": "cancel", "url": "https://example.com/start#step1"},
+            headers={"X-Worker-Secret": "worker-sec"},
+        )
     assert res.status_code == 200
     body = res.json()
     assert body["outcome"] == "needs_human"
     assert body["url"] == "https://example.com/portal/cancel"
     assert "https://example.com/portal/cancel" in body["reason"]
+    assert seen_proxy_urls and isinstance(seen_proxy_urls[0], str) and seen_proxy_urls[0].startswith("http://127.0.0.1:")
+    assert len(installed_ws) == 1
+    assert len(installed_routes) == 1
+    assert fake_ctx.route.await_args.args[0] == "**/*"
+    _assert_proxy_routes(allowed, blocked)
+    fake_ctx.request.fetch.assert_not_awaited()
     fake_ctx.close.assert_awaited_once()
     fake_pw.stop.assert_awaited_once()
 
@@ -590,7 +597,9 @@ def test_worker_page_blocks_service_workers(monkeypatch, tmp_path):
     fake_pw = NS(chromium=NS(launch_persistent_context=launch_mock))
     monkeypatch.setattr(browser_worker, "async_playwright", lambda: NS(start=AsyncMock(return_value=fake_pw)))
 
-    asyncio.run(browser_worker._page("u_sw"))
+    proxy_url = "http://127.0.0.1:8999"
+    asyncio.run(browser_worker._page("u_sw", proxy_url=proxy_url))
+    assert launch_mock.await_args.kwargs["proxy"]["server"] == proxy_url
     launch_mock.assert_awaited_once()
     assert launch_mock.await_args.kwargs.get("service_workers") == "block"
     assert launch_mock.await_args.args[0] == str((tmp_path / "u_sw").resolve())
@@ -699,6 +708,61 @@ def test_browser_client_requires_https_sends_oidc_secret_and_wraps_all_actions(m
     assert res_cancel["reason"].startswith("[content from browser worker reason;")
 
 
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (423, "Browser profile is busy; retry shortly."),
+        (503, "Browser worker is temporarily unavailable."),
+    ],
+)
+def test_browser_client_returns_worker_errors_without_receipts_or_retries(monkeypatch, status, message):
+    monkeypatch.setenv("BROWSER_WORKER_URL", "https://worker.example.com")
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "worker-sec")
+    monkeypatch.setattr(browser.id_token, "fetch_id_token", lambda _req, _aud: "test-token")
+    monkeypatch.setattr(socket, "getaddrinfo", _mock_dns_factory({"example.com": ["93.184.216.34"]}))
+    actions: list[str] = []
+    receipts: list[tuple] = []
+
+    def _post(url, *, json, **_kw):
+        actions.append(json["action"])
+        return httpx.Response(
+            status,
+            request=httpx.Request("POST", url),
+            json={"detail": "private worker detail", "outcome": "done"},
+        )
+
+    monkeypatch.setattr(httpx, "post", _post)
+    monkeypatch.setattr(browser.state, "write_receipt", lambda *args: receipts.append(args))
+    tc = NS(state={"user_id": "u_alice"})
+    expected = {"outcome": "error", "error": message}
+    assert browser.read_page("https://example.com/page", tc) == expected  # type: ignore[arg-type]
+    assert browser.fill_form("https://example.com/form", {"City": "Paris"}, "Fill form", tc) == expected  # type: ignore[arg-type]
+    assert browser.cancel_in_portal("https://example.com/sub", "Cancel sub", tc) == expected  # type: ignore[arg-type]
+    assert actions == ["read", "fill_form", "cancel"]
+    assert receipts == []
+
+
+def test_browser_client_raises_unmapped_worker_error_without_receipt_or_retry(monkeypatch):
+    monkeypatch.setenv("BROWSER_WORKER_URL", "https://worker.example.com")
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "worker-sec")
+    monkeypatch.setattr(browser.id_token, "fetch_id_token", lambda _req, _aud: "test-token")
+    actions: list[str] = []
+    receipts: list[tuple] = []
+
+    def _post(url, *, json, **_kw):
+        actions.append(json["action"])
+        return httpx.Response(500, request=httpx.Request("POST", url), json={"outcome": "done"})
+
+    monkeypatch.setattr(httpx, "post", _post)
+    monkeypatch.setattr(browser.state, "write_receipt", lambda *args: receipts.append(args))
+    tc = NS(state={"user_id": "u_alice"})
+    with pytest.raises(httpx.HTTPStatusError) as exc:
+        browser.cancel_in_portal("https://93.184.216.34/sub", "Cancel sub", tc)  # type: ignore[arg-type]
+    assert exc.value.response.status_code == 500
+    assert actions == ["cancel"]
+    assert receipts == []
+
+
 def test_computer_navigate_blocks_ssrf_and_installs_ctx_route(monkeypatch):
     monkeypatch.setattr(
         url_guard.socket,
@@ -723,30 +787,34 @@ def test_computer_navigate_blocks_ssrf_and_installs_ctx_route(monkeypatch):
         # Post-goto URL validation also blocks if browser landed on a non-public URL
         async def _goto_evil(_url, **_kw):
             fake_page.url = "http://127.0.0.1/internal"
+            return NS(ok=True)
 
         fake_page.goto = AsyncMock(side_effect=_goto_evil)
         with pytest.raises(ValueError):
             await comp.navigate("https://example.com/jump")
-
-        # Fragment-preserving page.url still tracks redirected checkout URL; SPA pushState updates last_url.
-        comp._record_main_nav("https://example.com/cart", "https://example.com/checkout")
-        fake_page.url = "https://example.com/cart#review"
-        fake_page.title = AsyncMock(return_value="Order")
-        st_frag = await comp._state()
-        assert st_frag.url == "https://example.com/checkout"
-        assert comp.last_url == "https://example.com/checkout"
-        assert comp.checkout_flagged is True
-
-        fake_page.url = "https://example.com/search"
-        st_spa = await comp._state()
-        assert st_spa.url == "https://example.com/search"
-        assert comp.last_url == "https://example.com/search"
-        assert comp.checkout_flagged is False
+        fake_page.screenshot.assert_not_awaited()
 
         # initialize() validates user_id path containment, blocks service workers, and registers ctx.route("**/*", ...)
         route_mock = AsyncMock()
-        new_page = NS(main_frame=object(), url="about:blank")
-        fake_ctx = NS(pages=[new_page], route=route_mock)
+        new_page = NS(
+            main_frame=object(),
+            url="about:blank",
+            title=AsyncMock(return_value="Order"),
+            screenshot=AsyncMock(return_value=b"\x89PNG"),
+            go_back=AsyncMock(return_value=None),
+        )
+        allowed = _make_route("https://example.com/cart", frame=new_page.main_frame)
+        blocked = _make_route("http://127.0.0.1/internal", is_nav=False, frame=new_page.main_frame)
+
+        async def _goto_checkout(_url, **_kw):
+            handler = route_mock.await_args.args[1]
+            await handler(allowed)
+            await handler(blocked)
+            new_page.url = "https://example.com/checkout"
+            return NS(ok=True)
+
+        new_page.goto = AsyncMock(side_effect=_goto_checkout)
+        fake_ctx = NS(pages=[new_page], route=route_mock, route_web_socket=AsyncMock(), close=AsyncMock())
         launch_mock = AsyncMock(return_value=fake_ctx)
         fake_pw = NS(chromium=NS(launch_persistent_context=launch_mock), stop=AsyncMock())
         monkeypatch.setattr(computer, "async_playwright", lambda: NS(start=AsyncMock(return_value=fake_pw)))
@@ -762,5 +830,85 @@ def test_computer_navigate_blocks_ssrf_and_installs_ctx_route(monkeypatch):
         route_mock.assert_awaited_once()
         assert route_mock.await_args.args[0] == "**/*"
         assert callable(route_mock.await_args.args[1])
+        fake_ctx.route_web_socket.assert_awaited_once()
+        assert launch_mock.await_args.kwargs["proxy"]["server"].startswith("http://127.0.0.1:")
+        assert launch_mock.await_args.kwargs["proxy"]["bypass"] == "<-loopback>"
+
+        st = await comp2.navigate("https://example.com/cart")
+        _assert_proxy_routes(allowed, blocked)
+        new_page.goto.assert_awaited_once_with("https://example.com/cart", wait_until="domcontentloaded", timeout=45000)
+        assert st.url == "https://example.com/checkout"
+        assert st.screenshot == b"\x89PNG"
+        assert comp2.last_url == "https://example.com/checkout"
+        assert comp2.checkout_flagged is True
+
+        # Same-document fragments and SPA navigation must use the live URL, not a prior redirect.
+        async def _goto_fragment(url, **_kw):
+            new_page.url = url
+            return None
+
+        new_page.goto = AsyncMock(side_effect=_goto_fragment)
+        st_frag = await comp2.navigate("https://example.com/checkout#review")
+        assert st_frag.url == "https://example.com/checkout#review"
+        assert comp2.last_url == st_frag.url
+        assert comp2.checkout_flagged is True
+        new_page.url = "https://example.com/search"
+        st_spa = await comp2.current_state()
+        assert st_spa.url == "https://example.com/search"
+        assert comp2.last_url == "https://example.com/search"
+        assert comp2.checkout_flagged is False
+        new_page.title.return_value = "Review Order"
+        assert (await comp2.go_back()).url == "https://example.com/search"
+        assert comp2.checkout_flagged is True
+
+        await comp2.close()
+        fake_ctx.close.assert_awaited_once()
+        fake_pw.stop.assert_awaited_once()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("action", "args", "response"),
+    [
+        ("navigate", ("https://example.com/start",), NS(ok=False, status=403)),
+        ("navigate", ("https://example.com/start",), None),
+        ("search", (), NS(ok=False, status=502)),
+        ("go_back", (), NS(ok=False, status=404)),
+        ("go_forward", (), NS(ok=False, status=500)),
+    ],
+)
+def test_computer_rejected_destination_closes_browser_without_screenshot(monkeypatch, action, args, response):
+    monkeypatch.setattr(
+        socket, "getaddrinfo", _mock_dns_factory({"example.com": ["93.184.216.34"], "www.google.com": ["93.184.216.35"]})
+    )
+    navigation = AsyncMock(return_value=response)
+    page = NS(
+        url="https://example.com/error",
+        goto=navigation,
+        go_back=navigation,
+        go_forward=navigation,
+        title=AsyncMock(return_value="Error"),
+        screenshot=AsyncMock(return_value=b"\x89PNG"),
+    )
+    ctx = NS(pages=[page], route=AsyncMock(), route_web_socket=AsyncMock(), close=AsyncMock())
+    pw = NS(chromium=NS(launch_persistent_context=AsyncMock(return_value=ctx)), stop=AsyncMock())
+    proxy = NS(start=AsyncMock(return_value="http://127.0.0.1:8999"), stop=AsyncMock())
+    monkeypatch.setattr(computer, "async_playwright", lambda: NS(start=AsyncMock(return_value=pw)))
+    monkeypatch.setattr(url_guard, "DnsPinnedProxy", lambda: proxy)
+
+    async def exercise():
+        comp = computer.PlaywrightComputer("u_nav")
+        await comp.initialize()
+        with pytest.raises(RuntimeError, match="Browser navigation failed"):
+            await getattr(comp, action)(*args)
+        with pytest.raises(RuntimeError, match="not initialized"):
+            await comp.current_state()
+        await comp.close()
+
+    asyncio.run(exercise())
+    navigation.assert_awaited_once()
+    page.screenshot.assert_not_awaited()
+    ctx.close.assert_awaited_once()
+    pw.stop.assert_awaited_once()
+    proxy.stop.assert_awaited_once()

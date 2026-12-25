@@ -115,6 +115,12 @@ PY
 
 deploy_firestore_indexes
 
+# Firestore TTL cleans up abandoned leases asynchronously. Acquisition checks
+# expires_at in the transaction without waiting for Firestore to delete the lease.
+gcloud firestore fields ttls update expires_at \
+  --collection-group=browser_profile_leases \
+  --enable-ttl --async --project "$PROJECT"
+
 # 2. Provision GCS Bucket for Persistent Browser Profiles (if not exists)
 echo "--> Verifying GCS persistent profile bucket..."
 if ! gcloud storage buckets describe "gs://$PROFILES_BUCKET" --project "$PROJECT" >/dev/null 2>&1; then
@@ -184,6 +190,7 @@ grant_worker_invoker() {
 
 grant_worker_bucket_access() {
   echo "--> Granting roles/storage.objectAdmin on gs://$PROFILES_BUCKET to $SA_COMPUTE..."
+  echo "    Ensure the worker service account can read, write, and delete browser_profile_leases documents in Firestore."
   gcloud storage buckets add-iam-policy-binding "gs://$PROFILES_BUCKET" \
     --project "$PROJECT" \
     --member="serviceAccount:${SA_COMPUTE}" \
@@ -230,14 +237,14 @@ deploy_worker() {
     --project "$PROJECT"
     --no-allow-unauthenticated
     --execution-environment gen2
-    --add-volume "name=profiles,type=cloud-storage,bucket=${PROFILES_BUCKET}"
+    --add-volume "name=profiles,type=cloud-storage,bucket=${PROFILES_BUCKET},mount-options=uid=10001;gid=10001"
     --add-volume-mount "volume=profiles,mount-path=/mnt/profiles"
     --cpu 2
     --memory 4Gi
     --concurrency "$WORKER_CONCURRENCY"
     --max-instances 5
     --timeout 300
-    --set-env-vars "^|^PROFILE_DIR=/mnt/profiles"
+    --set-env-vars "^|^PROFILE_DIR=/mnt/profiles|GOOGLE_CLOUD_PROJECT=${PROJECT}|PROFILE_LOCK_MODE=firestore"
     --set-secrets "$WORKER_SECRETS"
   )
   if [ -n "$VPC_NETWORK" ] && [ -n "$VPC_SUBNET" ]; then
