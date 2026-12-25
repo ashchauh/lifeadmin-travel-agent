@@ -113,7 +113,14 @@ def _run(user_id: str, action: str, **kw) -> dict:
         timeout=180,
         follow_redirects=False,
     )
-    r.raise_for_status()
+    try:
+        r.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 423:
+            return {"outcome": "error", "error": "Browser profile is busy; retry shortly."}
+        if exc.response.status_code == 503:
+            return {"outcome": "error", "error": "Browser worker is temporarily unavailable."}
+        raise
     res = r.json()
     if not isinstance(res, dict):
         return {"outcome": "error", "error": "Invalid response from browser worker."}
