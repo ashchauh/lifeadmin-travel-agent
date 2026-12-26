@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hmac
 import ipaddress
 import logging
+import math
 import os
 import re
 import socket
@@ -14,6 +16,12 @@ from pathlib import Path
 from typing import Any, NamedTuple, Self
 
 log = logging.getLogger(__name__)
+
+CHROMIUM_SECURITY_ARGS: tuple[str, ...] = (
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+    "--disable-quic",
+)
 
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -33,7 +41,6 @@ _BLOCKED_SUFFIXES = (
 )
 _NUMERIC_LABEL_RE = re.compile(r"(?:0[xX][0-9a-fA-F]*|[0-9]+)")
 _USER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 def verify_worker_secret(header: str | None) -> bool:
@@ -71,6 +78,8 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         return False
 
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip.is_site_local:
+            return False
         if ip.ipv4_mapped is not None and not _is_public_ip(ip.ipv4_mapped):
             return False
         if ip.sixtofour is not None and not _is_public_ip(ip.sixtofour):
@@ -86,17 +95,6 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
             if not _is_public_ip(embedded):
                 return False
     return True
-
-
-def origin_of(url: str) -> tuple[str, str, int]:
-    """Return normalized (scheme, hostname, port) with default HTTP/HTTPS ports filled in."""
-    parsed = urllib.parse.urlsplit(url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").rstrip(".").lower()
-    port = parsed.port
-    if port is None:
-        port = 443 if scheme == "https" else 80
-    return (scheme, host, port)
 
 
 def validate_public_host_port(host: str, port: int, *, resolve_dns: bool = True) -> list[str]:
@@ -399,16 +397,23 @@ async def _read_http_head(reader: asyncio.StreamReader) -> _ProxyRequest:
         raise ValueError("Unsupported request line.")
     method, target, version = match.groups()
     fields, headers = await _read_headers(reader, len(line))
-    if "host" in fields:
-        _parse_authority(fields["host"], default_port=80)
-    elif version == "1.1":
+    host_header = _parse_authority(fields["host"], default_port=80) if "host" in fields else None
+    if host_header is None and version == "1.1":
         raise ValueError("Missing Host header.")
     if method == "CONNECT":
         if "content-length" in fields or "transfer-encoding" in fields:
             raise ValueError("CONNECT cannot carry a request body.")
-        return _ProxyRequest(*_parse_authority(target))
+        target_host, target_port = _parse_authority(target)
+        if "host" in fields and _parse_authority(fields["host"], default_port=target_port) != (
+            target_host,
+            target_port,
+        ):
+            raise ValueError("Host header does not match target.")
+        return _ProxyRequest(target_host, target_port)
 
     host, port, authority, path = _http_target(target)
+    if host_header is not None and host_header != (host, port):
+        raise ValueError("Host header does not match target.")
     outgoing = [f"{method} {path} HTTP/1.1", f"Host: {authority}", *headers]
     length = _body_length(fields, version)
     if length is None:
@@ -419,25 +424,50 @@ async def _read_http_head(reader: asyncio.StreamReader) -> _ProxyRequest:
     return _ProxyRequest(host, port, "\r\n".join(outgoing).encode("latin-1"), length)
 
 
-async def _copy_bytes(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, count: int) -> None:
+class _ClientReadError(Exception):
+    """Internal marker distinguishing browser body read errors from upstream write failures."""
+
+
+async def _read_client_body(awaitable: Awaitable[bytes], idle_timeout: float) -> bytes:
+    try:
+        async with asyncio.timeout(idle_timeout):
+            return await awaitable
+    except (TimeoutError, asyncio.IncompleteReadError, ValueError, OSError) as exc:
+        raise _ClientReadError(str(exc)) from exc
+
+
+async def _write_upstream(writer: asyncio.StreamWriter, data: bytes, idle_timeout: float) -> None:
+    writer.write(data)
+    async with asyncio.timeout(idle_timeout):
+        await writer.drain()
+
+
+async def _copy_bytes(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, count: int, idle_timeout: float
+) -> None:
     while count:
-        data = await reader.read(min(count, _BUFFER_BYTES))
+        data = await _read_client_body(reader.read(min(count, _BUFFER_BYTES)), idle_timeout)
         if not data:
             raise ValueError("Incomplete request body.")
-        writer.write(data)
-        await writer.drain()
+        await _write_upstream(writer, data, idle_timeout)
         count -= len(data)
 
 
-async def _forward_body(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, length: int | None) -> None:
+async def _forward_body(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    length: int | None,
+    *,
+    idle_timeout: float = 30.0,
+) -> None:
     if length is not None:
-        await _copy_bytes(reader, writer, length)
+        await _copy_bytes(reader, writer, length, idle_timeout)
         return
 
     # Browser uploads need plain chunks only. Never relay raw size lines, extensions or trailers.
     remaining = _MAX_BODY_BYTES
     while True:
-        line = await reader.readline()
+        line = await _read_client_body(reader.readline(), idle_timeout)
         if not re.fullmatch(rb"[0-9A-Fa-f]{1,8}\r\n", line):
             raise ValueError("Invalid chunk size.")
         size = int(line[:-2], 16)
@@ -445,13 +475,12 @@ async def _forward_body(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             raise ValueError("Excessive request body.")
         if size:
             remaining -= size
-            writer.write(f"{size:x}\r\n".encode("ascii"))
-            await _copy_bytes(reader, writer, size)
-        if await reader.readexactly(2) != b"\r\n":
+            await _write_upstream(writer, f"{size:x}\r\n".encode("ascii"), idle_timeout)
+            await _copy_bytes(reader, writer, size, idle_timeout)
+        if await _read_client_body(reader.readexactly(2), idle_timeout) != b"\r\n":
             raise ValueError("Invalid chunk terminator or unsupported trailers.")
         if not size:
-            writer.write(b"0\r\n\r\n")
-            await writer.drain()
+            await _write_upstream(writer, b"0\r\n\r\n", idle_timeout)
             return
         writer.write(b"\r\n")
 
@@ -494,14 +523,42 @@ class DnsPinnedProxy:
         port: int = 0,
         connect_timeout: float = 15.0,
         connect_fn: Callable[[str, int], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]] | None = None,
+        dns_workers: int = 4,
+        max_connections: int = 64,
+        idle_timeout: float = 30.0,
+        max_response_bytes: int = 32 * 1024 * 1024,
+        max_tunnel_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         if host != "127.0.0.1":
             raise ValueError("The browser proxy must listen on 127.0.0.1.")
+        if isinstance(dns_workers, bool) or not isinstance(dns_workers, int) or dns_workers <= 0:
+            raise ValueError("dns_workers must be a positive integer.")
+        if isinstance(max_connections, bool) or not isinstance(max_connections, int) or max_connections <= 0:
+            raise ValueError("max_connections must be a positive integer.")
+        if (
+            isinstance(idle_timeout, bool)
+            or not isinstance(idle_timeout, (int, float))
+            or not math.isfinite(idle_timeout)
+            or idle_timeout <= 0
+        ):
+            raise ValueError("idle_timeout must be a positive finite number.")
+        if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be a positive integer.")
+        if isinstance(max_tunnel_bytes, bool) or not isinstance(max_tunnel_bytes, int) or max_tunnel_bytes <= 0:
+            raise ValueError("max_tunnel_bytes must be a positive integer.")
         self.host = host
         self.port = port
         self.connect_timeout = connect_timeout
         self._connect_fn = connect_fn
+        self._dns_workers = dns_workers
+        self._max_connections = max_connections
+        self._idle_timeout = float(idle_timeout)
+        self._max_response_bytes = max_response_bytes
+        self._max_tunnel_bytes = max_tunnel_bytes
         self._server: asyncio.Server | None = None
+        self._dns_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._dns_sem: asyncio.Semaphore | None = None
+        self._active_conns = 0
         self._active_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -513,20 +570,32 @@ class DnsPinnedProxy:
     async def start(self) -> str:
         if self._server is not None:
             return self.url
-        # StreamReader.readline counts the CR but not the final LF in its limit.
-        self._server = await asyncio.start_server(
-            self._on_client, host="127.0.0.1", port=self.port, limit=_MAX_LINE_BYTES - 1
+        self._dns_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._dns_workers,
+            thread_name_prefix="proxy-dns",
         )
-        socks = self._server.sockets
-        if not socks:
+        self._dns_sem = asyncio.Semaphore(self._dns_workers)
+        try:
+            # StreamReader.readline counts the CR but not the final LF in its limit.
+            self._server = await asyncio.start_server(
+                self._on_client, host="127.0.0.1", port=self.port, limit=_MAX_LINE_BYTES - 1
+            )
+            socks = self._server.sockets
+            if not socks:
+                await self.stop()
+                raise RuntimeError("Failed to bind DnsPinnedProxy listening socket.")
+            self.port = int(socks[0].getsockname()[1])
+        except BaseException:
             await self.stop()
-            raise RuntimeError("Failed to bind DnsPinnedProxy listening socket.")
-        self.port = int(socks[0].getsockname()[1])
+            raise
         return self.url
 
     async def stop(self) -> None:
         server = self._server
         self._server = None
+        executor = self._dns_executor
+        self._dns_executor = None
+        self._dns_sem = None
         if server is not None:
             server.close()
         # On Python 3.12, wait_closed also waits for every accepted client to disconnect.
@@ -537,6 +606,8 @@ class DnsPinnedProxy:
             await asyncio.gather(*tasks, return_exceptions=True)
         if server is not None:
             await server.wait_closed()
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -563,8 +634,15 @@ class DnsPinnedProxy:
         try:
             # The listener may have stopped between accept and this task's first turn.
             if self._server is not None:
-                async with asyncio.timeout(_MAX_CONNECTION_SECONDS):
-                    await self._handle_client(reader, writer)
+                if self._active_conns >= self._max_connections:
+                    await _write_http_error(writer, 503, "Service Unavailable", "Too many proxy connections.")
+                    return
+                self._active_conns += 1
+                try:
+                    async with asyncio.timeout(_MAX_CONNECTION_SECONDS):
+                        await self._handle_client(reader, writer)
+                finally:
+                    self._active_conns -= 1
         except Exception:
             log.debug("DnsPinnedProxy client connection terminated with error", exc_info=True)
         finally:
@@ -574,11 +652,34 @@ class DnsPinnedProxy:
                 if task is not None:
                     self._active_tasks.discard(task)
 
-    async def _pipe(self, src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
-        while chunk := await src.read(_BUFFER_BYTES):
+    async def _pipe(
+        self,
+        src: asyncio.StreamReader,
+        dst: asyncio.StreamWriter,
+        *,
+        max_bytes: int,
+        idle_timeout: float,
+        on_first_write: Callable[[], None] | None = None,
+    ) -> None:
+        total = 0
+        wrote = False
+        while True:
+            async with asyncio.timeout(idle_timeout):
+                chunk = await src.read(_BUFFER_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Upstream response or tunnel exceeded byte limit.")
+            if dst.is_closing():
+                break
+            if not wrote and on_first_write is not None:
+                on_first_write()
+            wrote = True
             dst.write(chunk)
-            await dst.drain()
-        if dst.can_write_eof():
+            async with asyncio.timeout(idle_timeout):
+                await dst.drain()
+        if dst.can_write_eof() and not dst.is_closing():
             dst.write_eof()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -592,12 +693,25 @@ class DnsPinnedProxy:
             await _write_http_error(writer, 400, "Bad Request", "Malformed HTTP proxy request.")
             return
 
+        loop = asyncio.get_running_loop()
+        dns_executor = self._dns_executor
+        dns_sem = self._dns_sem
+        if dns_executor is None or dns_sem is None:
+            await _write_http_error(writer, 503, "Service Unavailable", "Proxy is shutting down.")
+            return
+
         try:
             async with asyncio.timeout(self.connect_timeout):
-                ips = await asyncio.to_thread(validate_public_host_port, request.host, request.port)
+                async with dns_sem:
+                    ips = await loop.run_in_executor(
+                        dns_executor, validate_public_host_port, request.host, request.port
+                    )
                 up_reader, up_writer = await self._connect_pinned(ips, request.port)
         except ValueError:
             await _write_http_error(writer, 403, "Forbidden", "Destination is not allowed.")
+            return
+        except TimeoutError:
+            await _write_http_error(writer, 504, "Gateway Timeout", "Upstream connection timed out.")
             return
         except OSError:
             await _write_http_error(writer, 502, "Bad Gateway", "Upstream connection failed.")
@@ -607,128 +721,91 @@ class DnsPinnedProxy:
             if request.head is None:
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
-                async with asyncio.TaskGroup() as pipes:
-                    pipes.create_task(self._pipe(reader, up_writer))
-                    pipes.create_task(self._pipe(up_reader, writer))
+                c2u = asyncio.create_task(
+                    self._pipe(
+                        reader,
+                        up_writer,
+                        max_bytes=self._max_tunnel_bytes,
+                        idle_timeout=self._idle_timeout,
+                    )
+                )
+                u2c = asyncio.create_task(
+                    self._pipe(
+                        up_reader,
+                        writer,
+                        max_bytes=self._max_tunnel_bytes,
+                        idle_timeout=self._idle_timeout,
+                    )
+                )
+                try:
+                    done, pending = await asyncio.wait((c2u, u2c), return_when=asyncio.FIRST_COMPLETED)
+                    first = next(iter(done))
+                    exc = first.exception()
+                    if exc is not None:
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        raise exc
+                    if pending:
+                        other = next(iter(pending))
+                        try:
+                            async with asyncio.timeout(min(5.0, self._idle_timeout)):
+                                await other
+                        except TimeoutError:
+                            other.cancel()
+                            await asyncio.gather(other, return_exceptions=True)
+                finally:
+                    for task in (c2u, u2c):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(c2u, u2c, return_exceptions=True)
                 return
 
             try:
                 async with asyncio.timeout(self.connect_timeout):
                     up_writer.write(request.head)
                     await up_writer.drain()
-                    await _forward_body(reader, up_writer, request.content_length)
-            except (TimeoutError, asyncio.IncompleteReadError, ValueError):
+            except TimeoutError:
+                await _write_http_error(writer, 504, "Gateway Timeout", "Upstream request head timed out.")
+                return
+            except OSError:
+                await _write_http_error(writer, 502, "Bad Gateway", "Upstream write failed.")
+                return
+
+            try:
+                await _forward_body(
+                    reader, up_writer, request.content_length, idle_timeout=self._idle_timeout
+                )
+            except (_ClientReadError, ValueError):
                 await _write_http_error(writer, 400, "Bad Request", "Malformed HTTP request body.")
                 return
+            except TimeoutError:
+                await _write_http_error(writer, 504, "Gateway Timeout", "Upstream request body timed out.")
+                return
+            except OSError:
+                await _write_http_error(writer, 502, "Bad Gateway", "Upstream write failed.")
+                return
+
             # Chromium owns redirects and cookie handling. Relay the response unchanged.
-            await self._pipe(up_reader, writer)
+            response_started = False
+
+            def mark_started() -> None:
+                nonlocal response_started
+                response_started = True
+
+            try:
+                await self._pipe(
+                    up_reader,
+                    writer,
+                    max_bytes=self._max_response_bytes,
+                    idle_timeout=self._idle_timeout,
+                    on_first_write=mark_started,
+                )
+            except TimeoutError:
+                if not response_started:
+                    await _write_http_error(writer, 504, "Gateway Timeout", "Upstream response timed out.")
+            except (OSError, ValueError):
+                if not response_started:
+                    await _write_http_error(writer, 502, "Bad Gateway", "Upstream response failed.")
         finally:
             await _close_writer(up_writer)
-
-
-def make_ssrf_route_handler(
-    ctx: Any,
-    page: Any,
-    on_main_nav: Callable[[str, str], None] | None = None,
-    *,
-    max_hops: int = 10,
-) -> Callable[[Any], Awaitable[None]]:
-    """Compatibility API for existing callers and tests that manually follow redirects.
-
-    Production uses make_proxy_route_guard with DnsPinnedProxy instead, leaving
-    redirects and cookies to Chromium.
-    """
-
-    async def _handle_route(route: Any) -> None:
-        req = route.request
-        current_url = req.url
-        try:
-            await asyncio.to_thread(validate_public_http_url, current_url)
-        except ValueError:
-            await route.abort("blockedbyclient")
-            return
-
-        method = req.method
-        body = req.post_data_buffer
-        raw_headers = req.headers or {}
-        headers = {
-            k.lower(): v
-            for k, v in raw_headers.items()
-            if isinstance(k, str) and not k.startswith(":")
-        }
-        headers.pop("host", None)
-        headers.pop("transfer-encoding", None)
-
-        resp: Any = None
-        for hop in range(max_hops):
-            try:
-                if hop == 0:
-                    resp = await route.fetch(max_redirects=0)
-                else:
-                    fetch_kwargs: dict[str, Any] = {
-                        "method": method,
-                        "headers": dict(headers),
-                        "max_redirects": 0,
-                    }
-                    if body is not None:
-                        fetch_kwargs["data"] = body
-                    resp = await ctx.request.fetch(current_url, **fetch_kwargs)
-            except Exception:
-                log.warning("Blocking Playwright route after fetch failure on %s", current_url, exc_info=True)
-                await route.abort("blockedbyclient")
-                return
-
-            if resp.status not in _REDIRECT_STATUSES:
-                break
-
-            resp_headers = resp.headers or {}
-            location = next(
-                (v for k, v in resp_headers.items() if isinstance(k, str) and k.lower() == "location"),
-                None,
-            )
-            if not isinstance(location, str) or not location.strip():
-                await route.abort("blockedbyclient")
-                return
-
-            next_url = urllib.parse.urljoin(current_url, location.strip())
-            try:
-                await asyncio.to_thread(validate_public_http_url, next_url)
-            except ValueError:
-                await route.abort("blockedbyclient")
-                return
-
-            if (resp.status == 303 and method.upper() not in ("GET", "HEAD")) or (
-                resp.status in (301, 302) and method.upper() == "POST"
-            ):
-                method = "GET"
-                body = None
-                headers.pop("content-length", None)
-                headers.pop("content-type", None)
-
-            headers.pop("host", None)
-            headers.pop("transfer-encoding", None)
-            prev_origin = origin_of(current_url)
-            next_origin = origin_of(next_url)
-            if prev_origin != next_origin:
-                headers.pop("authorization", None)
-                headers.pop("proxy-authorization", None)
-                headers.pop("cookie", None)
-            if prev_origin[0] == "https" and next_origin[0] == "http":
-                headers.pop("referer", None)
-
-            current_url = next_url
-        else:
-            await route.abort("blockedbyclient")
-            return
-
-        if on_main_nav is not None:
-            try:
-                is_main_nav = bool(req.is_navigation_request() and req.frame == page.main_frame)
-            except Exception:
-                log.debug("Ignoring unavailable Playwright frame during main-nav tracking", exc_info=True)
-                is_main_nav = False
-            if is_main_nav:
-                on_main_nav(req.url, current_url)
-        await route.fulfill(response=resp)
-
-    return _handle_route

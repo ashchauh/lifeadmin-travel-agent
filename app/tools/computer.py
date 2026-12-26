@@ -107,6 +107,7 @@ class PlaywrightComputer(BaseComputer):
                 headless=os.environ.get("HEADLESS", "true") == "true",
                 viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]},
                 service_workers="block",
+                args=list(url_guard.CHROMIUM_SECURITY_ARGS),
                 proxy={"server": server, "bypass": "<-loopback>"},
             )
             self._context = ctx
@@ -140,12 +141,18 @@ class PlaywrightComputer(BaseComputer):
     async def current_state(self) -> ComputerState:
         return await self._state()
 
+    async def refresh_checkout_state(self) -> None:
+        if self.page is None:
+            return
+        title = await self.page.title()
+        self.last_url = self.page.url
+        self.checkout_flagged = bool(CHECKOUT_MARKERS.search(self.last_url) or CHECKOUT_MARKERS.search(title))
+
     async def _state(self) -> ComputerState:
         page = self._require_page()
-        title = await page.title()
-        self.last_url = page.url
-        self.checkout_flagged = bool(CHECKOUT_MARKERS.search(self.last_url) or CHECKOUT_MARKERS.search(title))
-        return ComputerState(screenshot=await page.screenshot(type="png"), url=self.last_url)
+        screenshot = await page.screenshot(type="png")
+        await self.refresh_checkout_state()
+        return ComputerState(screenshot=screenshot, url=self.last_url)
 
     async def open_web_browser(self) -> ComputerState:
         return await self._state()
@@ -322,6 +329,10 @@ def wrap_serialized_computer_tool(tool: Any, expected_computer: Any = None) -> A
         async with _get_computer_lock(target):
             if tool_context.state.get("_computer") is not target:
                 return {"error": "Browser session changed during execution."}
+            if tool_name not in READ_ONLY_COMPUTER_ACTIONS:
+                refresh = getattr(target, "refresh_checkout_state", None)
+                if callable(refresh):
+                    await refresh()
             blocked = evaluate_computer_gate(
                 tool_name=tool_name,
                 args=args,

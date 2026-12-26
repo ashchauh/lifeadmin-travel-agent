@@ -4,11 +4,10 @@ The worker builds from its own directory. Its standard-library-only module is
 also copied into the core image so both services run the same validation code.
 """
 from worker.security import (
+    CHROMIUM_SECURITY_ARGS,
     DnsPinnedProxy,
     make_proxy_route_guard,
-    make_ssrf_route_handler,
     make_websocket_guard,
-    origin_of,
     safe_profile_dir,
     socket,
     validate_public_host_port,
@@ -17,11 +16,10 @@ from worker.security import (
 )
 
 __all__ = [
+    "CHROMIUM_SECURITY_ARGS",
     "DnsPinnedProxy",
     "make_proxy_route_guard",
-    "make_ssrf_route_handler",
     "make_websocket_guard",
-    "origin_of",
     "safe_profile_dir",
     "socket",
     "validate_public_host_port",

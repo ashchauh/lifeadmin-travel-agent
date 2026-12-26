@@ -102,6 +102,124 @@ def test_playwright_state_toggles_and_require_page_and_missing_attrs(active_poli
     assert tc.hints[0] and "(unknown URL)" in tc.hints[0]
 
 
+def test_playwright_computer_state_reads_url_and_title_after_screenshot():
+    events: list[str] = []
+
+    class _OrderedPage:
+        def __init__(self):
+            self._url = "https://shop.example.com/cart"
+            self._title = "Cart"
+
+        @property
+        def url(self) -> str:
+            events.append("url")
+            return self._url
+
+        async def title(self) -> str:
+            events.append("title")
+            return self._title
+
+        async def screenshot(self, **_kw) -> bytes:
+            events.append("screenshot")
+            # Simulate a late redirect/navigation completing just before/during screenshot.
+            self._url = "https://shop.example.com/checkout"
+            self._title = "Checkout"
+            return b"\x89PNG"
+
+    pc = PlaywrightComputer("u_nav")
+    pc.page = _OrderedPage()  # type: ignore[assignment]
+    st = asyncio.run(pc._state())
+    assert events == ["screenshot", "title", "url"]
+    assert st.url == "https://shop.example.com/checkout"
+    assert st.screenshot == b"\x89PNG"
+    assert pc.last_url == "https://shop.example.com/checkout"
+    assert pc.checkout_flagged is True
+
+
+def test_playwright_computer_refresh_checkout_state():
+    pc = PlaywrightComputer("u_nav")
+    pc.last_url = "https://shop.example.com/cart"
+    pc.checkout_flagged = False
+    # No-op when page is None.
+    asyncio.run(pc.refresh_checkout_state())
+    assert pc.last_url == "https://shop.example.com/cart"
+    assert pc.checkout_flagged is False
+
+    fake_page = NS(
+        url="https://shop.example.com/checkout/review",
+        title=AsyncMock(return_value="Order Summary"),
+    )
+    pc.page = fake_page  # type: ignore[assignment]
+    asyncio.run(pc.refresh_checkout_state())
+    assert pc.last_url == "https://shop.example.com/checkout/review"
+    assert pc.checkout_flagged is True
+
+    fake_page.url = "https://shop.example.com/step3"
+    fake_page.title = AsyncMock(return_value="Confirm Order")
+    asyncio.run(pc.refresh_checkout_state())
+    assert pc.last_url == "https://shop.example.com/step3"
+    assert pc.checkout_flagged is True
+
+    fake_page.url = "https://shop.example.com/search"
+    fake_page.title = AsyncMock(return_value="Search")
+    asyncio.run(pc.refresh_checkout_state())
+    assert pc.last_url == "https://shop.example.com/search"
+    assert pc.checkout_flagged is False
+
+
+def test_serialized_computer_tool_refreshes_checkout_state_before_mutating_action(active_policy):
+    del active_policy
+
+    async def exercise():
+        pc = PlaywrightComputer("u_nav")
+        fake_page = NS(
+            url="https://shop.example.com/cart",
+            title=AsyncMock(return_value="Shopping Cart"),
+            screenshot=AsyncMock(return_value=b"\x89PNG"),
+            mouse=NS(click=AsyncMock(), wheel=AsyncMock()),
+        )
+        pc._context = NS()  # type: ignore[assignment]
+        pc.page = fake_page  # type: ignore[assignment]
+        await pc.current_state()
+        assert pc.checkout_flagged is False
+
+        toolset = webnav.PerTurnComputerToolset()
+        ro_ctx = NS(state={"_computer": pc, "user_id": "u_nav"})
+        tools = {t.name: t for t in await toolset.get_tools(ro_ctx)}  # type: ignore[arg-type]
+
+        # Late navigation to checkout after the previous screenshot leaves checkout_flagged stale until refreshed.
+        fake_page.url = "https://shop.example.com/checkout"
+        fake_page.title = AsyncMock(return_value="Payment")
+
+        # Read-only actions still run without confirmation.
+        tc_scroll = _ctx(pc)
+        tc_state = _ctx(pc)
+        with approvals.turn_tracker_scope() as tr_ro:
+            scroll_res = await tools["scroll_document"].run_async(args={"direction": "down"}, tool_context=tc_scroll)
+            state_res = await tools["current_state"].run_async(args={}, tool_context=tc_state)
+            assert isinstance(scroll_res, dict) and not scroll_res.get("error")
+            assert isinstance(state_res, dict) and not state_res.get("error")
+            assert tc_scroll.hints == [] and tc_state.hints == []
+            assert not tr_ro.started.is_set()
+        fake_page.mouse.wheel.assert_awaited_once()
+
+        # Reset stale flag as if a late client-side redirect happened after current_state()'s screenshot.
+        pc.last_url = "https://shop.example.com/cart"
+        pc.checkout_flagged = False
+        tc_click = _ctx(pc)
+        with approvals.turn_tracker_scope() as tr_mut:
+            res = await tools["click_at"].run_async(args={"x": 100, "y": 200}, tool_context=tc_click)
+            assert isinstance(res, dict) and "confirmation" in res["error"].lower()
+            fake_page.mouse.click.assert_not_awaited()
+            assert pc.checkout_flagged is True
+            assert pc.last_url == "https://shop.example.com/checkout"
+            assert tc_click.actions.skip_summarization is True
+            assert tc_click.hints and "https://shop.example.com/checkout" in (tc_click.hints[0] or "")
+            assert not tr_mut.started.is_set()
+
+    asyncio.run(exercise())
+
+
 def test_backstop_allows_read_only_actions_on_checkout(active_policy):
     del active_policy
     expected_read_only = frozenset({
