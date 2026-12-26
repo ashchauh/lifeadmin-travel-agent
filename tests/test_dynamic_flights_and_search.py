@@ -1,7 +1,6 @@
 """Tests for dynamic flight route engine and Google Search Grounding integration."""
-import pytest
 from app.tools.travel import search_flights, _normalize_airport, _haversine_miles
-from app.agents import specialists, root
+from app.agents import specialists
 from app.agents.shared import SEARCH_TOOLS
 
 

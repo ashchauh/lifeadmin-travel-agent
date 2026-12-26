@@ -16,7 +16,7 @@ def current_and_next_days(lat: float, lon: float, days: int = 3) -> dict:
     cur = j["current"]
     daily = [{"date": d, "sky": CODES.get(c, "unknown"), "high": hi, "low": lo, "rain_pct": pp}
              for d, c, hi, lo, pp in zip(j["daily"]["time"], j["daily"]["weather_code"], j["daily"]["temperature_2m_max"],
-                                         j["daily"]["temperature_2m_min"], j["daily"]["precipitation_probability_max"])]
+                                         j["daily"]["temperature_2m_min"], j["daily"]["precipitation_probability_max"], strict=False)]
     summary = f"now {round(cur['temperature_2m'])}F {CODES.get(cur['weather_code'], '')}; " + \
               "; ".join(f"{d['date'][5:]}: {d['sky']} {round(d['low'])}-{round(d['high'])}F rain {d['rain_pct']}%" for d in daily)
     return {"current": cur, "daily": daily, "summary": summary}

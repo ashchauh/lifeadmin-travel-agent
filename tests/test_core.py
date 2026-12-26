@@ -223,8 +223,8 @@ def test_unverified_sender_blocked_for_unconsented_paused_and_commands(monkeypat
     monkeypatch.setattr(core.ctxmod, "build", lambda _u: {})
 
     class _FakeRunner:
-        async def run_async(self, *, user_id, session_id, new_message):
-            del user_id, session_id
+        async def run_async(self, *, user_id, session_id, new_message, run_config=None):
+            del user_id, session_id, run_config
             runner_messages.append(new_message)
             yield NS(
                 author="coordinator",
@@ -273,8 +273,8 @@ def test_unverified_sender_blocked_for_unconsented_paused_and_commands(monkeypat
     unv_mode = {"kind": "approval_request"}
 
     class _EdgeRunner:
-        async def run_async(self, *, user_id, session_id, new_message):
-            del user_id, session_id, new_message
+        async def run_async(self, *, user_id, session_id, new_message, run_config=None):
+            del user_id, session_id, new_message, run_config
             kind = unv_mode["kind"]
             if kind == "approval_request":
                 fc = NS(
@@ -446,8 +446,8 @@ def test_approval_finalization_when_runner_or_log_cost_raises(monkeypatch):
     runner_mode = {"mode": "ok", "calls": 0}
 
     class _ModeRunner:
-        async def run_async(self, *, user_id, session_id, new_message):
-            del user_id, session_id, new_message
+        async def run_async(self, *, user_id, session_id, new_message, run_config=None):
+            del user_id, session_id, new_message, run_config
             runner_mode["calls"] += 1
             mode = runner_mode["mode"]
             if mode == "raise_before_start":
@@ -797,3 +797,8 @@ def test_attachment_url_redirects_auth_stripping_and_b64_size_cap(monkeypatch):
     assert sched_outs and sched_outs[0].text == "checked"
     assert isinstance(seen_sched[0], types.Content) and "WATCH DUE [t1]" in seen_sched[0].parts[0].text
     assert bumped == [("t1", 30)]
+
+
+def test_default_allowed_media_hosts_includes_mms_twiliocdn():
+    assert "mms.twiliocdn.com" in core.DEFAULT_ALLOWED_MEDIA_HOSTS
+    assert {"api.twilio.com", "media.twiliocdn.com", "mms.twiliocdn.com"} <= core._allowed_media_hosts()

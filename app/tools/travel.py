@@ -198,7 +198,6 @@ def search_flights(origin: str, destination: str, depart_date: str = "", return_
     orig = _normalize_airport(origin)
     dest = _normalize_airport(destination)
     date_str = _resolve_date(depart_date)
-    return_str = _resolve_date(return_date) if return_date else ""
 
     if duffel.is_duffel_configured():
         duffel_res = duffel.search_offers(

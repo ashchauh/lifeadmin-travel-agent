@@ -2,7 +2,6 @@
 import os
 from unittest.mock import MagicMock, patch
 import httpx
-import pytest
 
 from app.tools import duffel, travel
 from google.adk.tools import ToolContext

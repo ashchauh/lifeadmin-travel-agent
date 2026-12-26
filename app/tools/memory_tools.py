@@ -1,6 +1,7 @@
 """Profile, household, memories and standing rules. Saving is free (it is the user's own data); the user can
 list and delete everything."""
 import math
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from google.adk.tools import ToolContext
 
@@ -19,6 +20,17 @@ def save_profile(tool_context: ToolContext, given_name: str = "", family_name: s
         home_airport: IATA. insurance: e.g. "Delta Dental PPO, member 1234". notes: anything else.
     """
     fields = {k: v for k, v in locals().items() if k != "tool_context" and v}
+    if "timezone" in fields:
+        tz = str(fields["timezone"]).strip()
+        if not tz:
+            return {"error": f"Invalid IANA timezone: {timezone!r}. Expected a valid IANA zone such as 'America/New_York'."}
+        try:
+            ZoneInfo(tz)
+        except (ZoneInfoNotFoundError, ValueError):
+            return {"error": f"Invalid IANA timezone: {timezone!r}. Expected a valid IANA zone such as 'America/New_York'."}
+        fields["timezone"] = tz
+    if not fields:
+        return {"saved": []}
     state.update_profile(tool_context.state["user_id"], **fields)
     tool_context.state["profile"] = {**tool_context.state.get("profile", {}), **fields}
     return {"saved": list(fields)}

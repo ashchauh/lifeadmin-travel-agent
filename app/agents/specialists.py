@@ -1,4 +1,4 @@
-"""One specialist per use-case family from the Instinct evidence. Each owns a narrow toolset and a playbook."""
+"""One specialist per life-admin domain. Each owns a narrow toolset and a playbook."""
 from app.agents.shared import (BROWSER_ACT, BROWSER_READ, INBOX_READ, SEND_AS_USER, SMART_MODEL, TRAVEL_TOOLS, specialist)
 
 travel = specialist("travel", "Flights, hotels, trains (Amtrak), buses (Greyhound, Peter Pan, FlixBus), tickets, itineraries.", """

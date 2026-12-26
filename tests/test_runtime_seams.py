@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace as NS
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from google.adk.sessions import InMemorySessionService
@@ -19,7 +20,7 @@ from app import core, main
 from app.envelope import Outbound
 from app.harness import approvals, state
 from app.tools import computer as comp_mod
-from app.tools import duffel, messaging, payments, travel
+from app.tools import duffel, messaging, payments, places, travel
 
 
 class _FakeSnap:
@@ -315,8 +316,8 @@ def test_voice_status_unmocked_core_seam_avoids_double_wrapping_and_preserves_is
     seen_prompts: list[str] = []
 
     class _StubRunner:
-        async def run_async(self, *, user_id, session_id, new_message):
-            del user_id, session_id
+        async def run_async(self, *, user_id, session_id, new_message, run_config=None):
+            del user_id, session_id, run_config
             seen_prompts.append(new_message.parts[0].text)
             yield NS(
                 author="watches",
@@ -633,3 +634,76 @@ def test_confirmed_webnav_policy_block_rolls_back_approval_to_pending(monkeypatc
     assert any("paused" in o.text.lower() for o in outs)
     assert fake_db.collections["approvals"]["ap_web"]["status"] == "pending"
     assert not re.search(r"approved", fake_db.collections["approvals"]["ap_web"]["status"])
+
+
+def test_places_key_and_http_error_handling(monkeypatch):
+    monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
+    monkeypatch.setattr(places, "PLACES_KEY", "placeholder-places-key")
+    assert places._places_key() == ""
+    assert "not configured" in places.search_nearby("dentist", 42.3, -71.1)["error"]
+    assert "not configured" in places.travel_time("A", "B")["error"]
+
+    monkeypatch.setattr(places, "PLACES_KEY", "test-places-key")
+    assert places._places_key() == "test-places-key"
+
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "placeholder-places-key")
+    assert places._places_key() == ""
+
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "  env-places-key  ")
+    assert places._places_key() == "env-places-key"
+
+    req_get = httpx.Request("GET", "https://geocoding-api.open-meteo.com/v1/search")
+    resp_503 = httpx.Response(503, request=req_get)
+    monkeypatch.setattr(
+        places.httpx,
+        "get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(httpx.HTTPStatusError("503", request=req_get, response=resp_503)),
+    )
+    geo_status = places.geocode("Boston")
+    assert geo_status == {"error": "Geocoding service returned HTTP 503"}
+
+    monkeypatch.setattr(
+        places.httpx,
+        "get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(httpx.ConnectError("timeout", request=req_get)),
+    )
+    geo_net = places.geocode("Boston")
+    assert geo_net == {"error": "Location service temporarily unavailable."}
+
+    req_post = httpx.Request("POST", "https://places.googleapis.com/v1/places:searchText")
+    resp_403 = httpx.Response(403, request=req_post)
+    monkeypatch.setattr(
+        places.httpx,
+        "post",
+        lambda *_a, **_kw: (_ for _ in ()).throw(httpx.HTTPStatusError("403", request=req_post, response=resp_403)),
+    )
+    assert places.search_nearby("dentist", 42.3, -71.1) == {"error": "Places service returned HTTP 403"}
+    assert places.travel_time("A", "B") == {"error": "Routes service returned HTTP 403"}
+
+    monkeypatch.setattr(
+        places.httpx,
+        "post",
+        lambda *_a, **_kw: (_ for _ in ()).throw(httpx.ReadTimeout("timeout", request=req_post)),
+    )
+    assert places.search_nearby("dentist", 42.3, -71.1) == {"error": "Location service temporarily unavailable."}
+    assert places.travel_time("A", "B") == {"error": "Location service temporarily unavailable."}
+
+
+def test_deploy_scripts_hardening_guards():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    dev_sh = (root / "deploy.sh").read_text(encoding="utf-8")
+    prod_sh = (root / "deploy_production.sh").read_text(encoding="utf-8")
+
+    assert 'CORE_MAX_INSTANCES="${CORE_MAX_INSTANCES:-1}"' in dev_sh
+    assert '--max-instances "$CORE_MAX_INSTANCES"' in dev_sh
+    assert "ASYNC_DISPATCH_MODE=${ASYNC_DISPATCH_MODE:-inline}" in dev_sh
+
+    assert 'CORE_MAX_INSTANCES="${CORE_MAX_INSTANCES:-1}"' in prod_sh
+    assert '--max-instances "$CORE_MAX_INSTANCES"' in prod_sh
+    assert 'if [ -n "$AGENT_ENGINE_ID" ]; then' in prod_sh
+    assert "placeholder-places-key" not in prod_sh
+    assert "places-key:GOOGLE_PLACES_API_KEY" in prod_sh
+    assert "gcloud storage buckets create \"gs://$PROFILES_BUCKET\" --project \"$PROJECT\" --location \"$REGION\" || true" not in prod_sh
+    assert 'if [ "$CORE_ALLOW_UNAUTHENTICATED" = "false" ]; then\n  SCHEDULER_AUDIENCE="${CORE_URL%/}"' in prod_sh

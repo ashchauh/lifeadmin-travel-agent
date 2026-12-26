@@ -26,7 +26,7 @@ from app import core
 from app.envelope import Inbound
 from app.harness.approvals import gated_tool
 
-BOOKED = []
+BOOKED: list[tuple[str, str]] = []
 
 
 def search_flights(origin: str, destination: str, depart_date: str) -> dict:
