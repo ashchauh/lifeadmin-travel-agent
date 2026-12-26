@@ -3,7 +3,7 @@ location). Built once per turn in core.py and persisted via session state_delta.
 import asyncio
 import logging
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from google.adk.agents.callback_context import CallbackContext
 
@@ -14,9 +14,20 @@ log = logging.getLogger("context")
 
 
 def build(user: dict) -> dict:
-    profile = user.get("profile", {})
-    tz = profile.get("timezone", "America/New_York")
-    local_now = datetime.now(ZoneInfo(tz))
+    profile = user.get("profile") or {}
+    raw_tz = profile.get("timezone")
+    tz = "America/New_York"
+    zone = ZoneInfo(tz)
+    if isinstance(raw_tz, str) and raw_tz.strip():
+        candidate = raw_tz.strip()
+        try:
+            zone = ZoneInfo(candidate)
+            tz = candidate
+        except (ZoneInfoNotFoundError, ValueError, KeyError, TypeError):
+            log.warning("Invalid profile timezone %r for user %s; falling back to %s", raw_tz, user.get("user_id"), tz)
+    elif raw_tz is not None and raw_tz != "":
+        log.warning("Invalid profile timezone %r for user %s; falling back to %s", raw_tz, user.get("user_id"), tz)
+    local_now = datetime.now(zone)
     bundle = {
         "user_id": user["user_id"], "name": user.get("name"), "profile": profile,
         "household": user.get("household", {}),

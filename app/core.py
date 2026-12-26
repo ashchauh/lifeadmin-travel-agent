@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from typing import Literal
 
 import httpx
+from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 from google.adk.events import Event, EventActions
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService, VertexAiSessionService
@@ -37,14 +38,14 @@ _IN_PROCESS_WEBNAV_ACTIVE = True
 
 
 def build_session_service():
-    """Return configured ADK SessionService, blocking VertexAiSessionService until remote webnav (Wave 3 M6)."""
+    """Return configured ADK SessionService, blocking VertexAiSessionService until remote webnav is enabled."""
     engine = (os.environ.get("AGENT_ENGINE_ID") or "").strip()
     if not engine:
         return InMemorySessionService()
     if _IN_PROCESS_WEBNAV_ACTIVE:
         raise RuntimeError(
             "AGENT_ENGINE_ID (VertexAiSessionService) cannot be enabled while in-process "
-            "_computer webnav handles are active in session state; complete Wave 3 M6 first."
+            "_computer webnav handles are active in session state; move webnav to the remote browser worker first."
         )
     project = (os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
     location = (os.environ.get("GOOGLE_CLOUD_LOCATION") or "").strip()
@@ -63,7 +64,7 @@ NO = frozenset({"no", "decline", "cancel", "skip"})
 
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_ATTACHMENT_B64_LEN = 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3)
-DEFAULT_ALLOWED_MEDIA_HOSTS = frozenset({"api.twilio.com", "media.twiliocdn.com"})
+DEFAULT_ALLOWED_MEDIA_HOSTS = frozenset({"api.twilio.com", "media.twiliocdn.com", "mms.twiliocdn.com"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_MEDIA_REDIRECTS = 3
 
@@ -391,7 +392,13 @@ async def _run_with_tracker(
     texts: list[str] = []
     tool_calls, in_tok, out_tok, last_agent = 0, 0, 0, "coordinator"
     try:
-        async for ev in runner.run_async(user_id=inb.user_id, session_id=session_id, new_message=new_message):
+        run_cfg = RunConfig(tool_thread_pool_config=ToolThreadPoolConfig(max_workers=8))
+        async for ev in runner.run_async(
+            user_id=inb.user_id,
+            session_id=session_id,
+            new_message=new_message,
+            run_config=run_cfg,
+        ):
             last_agent = ev.author or last_agent
             if ev.usage_metadata:
                 in_tok += ev.usage_metadata.prompt_token_count or 0

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            worker/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt -r worker/requirements.txt
+
+      - name: Run unit tests
+        run: pytest -q
+
+      - name: Lint with ruff
+        run: ruff check --no-cache --isolated --select E,F,B,W --ignore E501,E402,E702 app worker tests scripts
+
+      - name: Type-check with mypy
+        run: mypy --explicit-package-bases --ignore-missing-imports --follow-imports=silent app worker tests
+
+      - name: Check deployment scripts syntax
+        run: bash -n deploy.sh deploy_production.sh

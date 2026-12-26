@@ -12,6 +12,7 @@ from app.agents.root import root_agent
 from app.envelope import Inbound
 from app.harness import context as ctxmod
 from app.harness import state
+from app.tools import memory_tools
 
 
 def test_build_session_service_gates_agent_engine_id_until_remote_webnav(monkeypatch):
@@ -23,7 +24,7 @@ def test_build_session_service_gates_agent_engine_id_until_remote_webnav(monkeyp
 
     # 2. Setting AGENT_ENGINE_ID while _IN_PROCESS_WEBNAV_ACTIVE=True fails closed with RuntimeError.
     monkeypatch.setenv("AGENT_ENGINE_ID", "1234567890")
-    with pytest.raises(RuntimeError, match="M6"):
+    with pytest.raises(RuntimeError, match="remote browser worker"):
         core.build_session_service()
 
     # 3. Once M6 lifts _IN_PROCESS_WEBNAV_ACTIVE, missing project OR location fails closed.
@@ -112,11 +113,13 @@ def test_core_state_delta_persists_sender_verified_builds_once_off_thread_and_re
     monkeypatch.setattr(svc, "create_session", server_create_session)
 
     observed_session_ids: list[str] = []
+    observed_run_configs: list[object] = []
 
     class _FakeRunner:
-        async def run_async(self, *, user_id, session_id, new_message):
+        async def run_async(self, *, user_id, session_id, new_message, run_config=None):
             del new_message
             observed_session_ids.append(session_id)
+            observed_run_configs.append(run_config)
             s = await svc.get_session(app_name=core.APP_NAME, user_id=user_id, session_id=session_id)
             assert s is not None
             yield NS(
@@ -135,6 +138,8 @@ def test_core_state_delta_persists_sender_verified_builds_once_off_thread_and_re
     )
     assert out1[0].text == "verified=True;local=turn-1"
     assert observed_session_ids == [seen_server_sid]
+    assert observed_run_configs[0] is not None
+    assert observed_run_configs[0].tool_thread_pool_config.max_workers == 8  # type: ignore[attr-defined]
     assert updated_sessions == [("u1", seen_server_sid)]
     user_doc["session_id"] = seen_server_sid
 
@@ -230,3 +235,44 @@ def test_context_load_into_state_short_circuits_and_runs_off_thread(monkeypatch)
     assert get_calls == ["u1"]
     assert len(build_threads) == 1 and build_threads[0] != main_tid
     assert cold.state["local_time"] == "Mon"
+
+
+def test_save_profile_validates_timezone_and_empty_fields(monkeypatch):
+    profile_updates: list[tuple[str, dict]] = []
+    monkeypatch.setattr(state, "update_profile", lambda uid, **fields: profile_updates.append((uid, fields)))
+
+    tc_empty = NS(state={"user_id": "u1", "profile": {"timezone": "America/Chicago"}})
+    assert memory_tools.save_profile(tc_empty) == {"saved": []}  # type: ignore[arg-type]
+    assert profile_updates == []
+
+    tc_bad = NS(state={"user_id": "u1", "profile": {"timezone": "America/Chicago"}})
+    res_bad = memory_tools.save_profile(tc_bad, given_name="Ada", timezone="Mars/Olympus_Mons")  # type: ignore[arg-type]
+    assert "Invalid IANA timezone" in res_bad["error"]
+    assert profile_updates == []
+    assert tc_bad.state["profile"] == {"timezone": "America/Chicago"}
+
+    tc_ws = NS(state={"user_id": "u1", "profile": {}})
+    res_ws = memory_tools.save_profile(tc_ws, timezone="   ")  # type: ignore[arg-type]
+    assert "Invalid IANA timezone" in res_ws["error"]
+    assert profile_updates == []
+
+    tc_ok = NS(state={"user_id": "u1", "profile": {}})
+    res_ok = memory_tools.save_profile(tc_ok, timezone="  America/Los_Angeles ")  # type: ignore[arg-type]
+    assert res_ok == {"saved": ["timezone"]}
+    assert profile_updates == [("u1", {"timezone": "America/Los_Angeles"})]
+    assert tc_ok.state["profile"] == {"timezone": "America/Los_Angeles"}
+
+
+def test_context_build_falls_back_on_invalid_timezone(monkeypatch):
+    monkeypatch.setattr(state, "standing_rules", lambda _u: [])
+    monkeypatch.setattr(state, "open_tasks", lambda _u: [])
+    monkeypatch.setattr(state, "list_memories", lambda _u, _n=30: [])
+
+    bad_user = {"user_id": "u1", "profile": {"timezone": "Not/A_Real_Zone"}}
+    bundle = ctxmod.build(bad_user)
+    assert bundle["timezone"] == "America/New_York"
+    assert bundle["local_time"]
+
+    none_tz_user = {"user_id": "u1", "profile": {"timezone": 12345}}
+    bundle2 = ctxmod.build(none_tz_user)
+    assert bundle2["timezone"] == "America/New_York"

@@ -27,6 +27,8 @@ EMAIL_VERIFIED_DOMAINS="${EMAIL_VERIFIED_DOMAINS:-}"
 ALLOWED_MEDIA_HOSTS="${ALLOWED_MEDIA_HOSTS:-}"
 CORE_SA="${CORE_SA:-}"
 CORE_ALLOW_UNAUTHENTICATED="${CORE_ALLOW_UNAUTHENTICATED:-true}"
+# Default to 1 instance while InMemorySessionService is active until remote webnav moves sessions to VertexAiSessionService.
+CORE_MAX_INSTANCES="${CORE_MAX_INSTANCES:-1}"
 WORKER_CONCURRENCY="${WORKER_CONCURRENCY:-1}"
 DEPLOY_FIRESTORE_INDEXES="${DEPLOY_FIRESTORE_INDEXES:-true}"
 VPC_NETWORK="${VPC_NETWORK:-}"
@@ -42,6 +44,14 @@ ASSISTANT_EMAIL="${ASSISTANT_EMAIL:-}"
 IMESSAGE_API_URL="${IMESSAGE_API_URL:-}"
 PUSH_WEBHOOK_URL="${PUSH_WEBHOOK_URL:-}"
 
+if [ -n "$AGENT_ENGINE_ID" ]; then
+  echo "Error: AGENT_ENGINE_ID cannot be enabled until webnav moves to the remote browser worker." >&2
+  exit 1
+fi
+if ! [[ "$CORE_MAX_INSTANCES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: CORE_MAX_INSTANCES must be a positive integer." >&2
+  exit 1
+fi
 if [ "$CORE_ALLOW_UNAUTHENTICATED" != "true" ] && [ "$CORE_ALLOW_UNAUTHENTICATED" != "false" ]; then
   echo "Error: CORE_ALLOW_UNAUTHENTICATED must be 'true' or 'false'." >&2
   exit 1
@@ -152,7 +162,7 @@ enable_firestore_ttl
 # 2. Provision GCS Bucket for Persistent Browser Profiles (if not exists)
 echo "--> Verifying GCS persistent profile bucket..."
 if ! gcloud storage buckets describe "gs://$PROFILES_BUCKET" --project "$PROJECT" >/dev/null 2>&1; then
-  gcloud storage buckets create "gs://$PROFILES_BUCKET" --project "$PROJECT" --location "$REGION" || true
+  gcloud storage buckets create "gs://$PROFILES_BUCKET" --project "$PROJECT" --location "$REGION"
 fi
 
 # 3. Resolve Service Accounts & Secret Manager Bindings (before any deploy)
@@ -167,21 +177,16 @@ if ! gcloud secrets describe internal-key --project "$PROJECT" >/dev/null 2>&1; 
   openssl rand -hex 16 | tr -d '\n' | gcloud secrets create internal-key --data-file=- --project "$PROJECT"
 fi
 
-if ! gcloud secrets describe places-key --project "$PROJECT" >/dev/null 2>&1; then
-  echo "--> Creating secret 'places-key' (placeholder) in Secret Manager..."
-  echo -n "placeholder-places-key" | gcloud secrets create places-key --data-file=- --project "$PROJECT"
-fi
-
 if ! gcloud secrets describe worker-secret --project "$PROJECT" >/dev/null 2>&1; then
   echo "--> Creating secret 'worker-secret' in Secret Manager..."
   openssl rand -hex 32 | tr -d '\n' | gcloud secrets create worker-secret --data-file=- --project "$PROJECT"
 fi
 
-SECRETS="INTERNAL_API_KEY=internal-key:latest,GOOGLE_PLACES_API_KEY=places-key:latest,WORKER_SHARED_SECRET=worker-secret:latest"
+SECRETS="INTERNAL_API_KEY=internal-key:latest,WORKER_SHARED_SECRET=worker-secret:latest"
 WORKER_SECRETS="WORKER_SHARED_SECRET=worker-secret:latest"
 
 # Optional secrets appended if present in Secret Manager (email/iMessage webhooks fail closed when absent)
-for s in duffel-token:DUFFEL_TOKEN stripe-secret:STRIPE_SECRET_KEY twilio-token:TWILIO_AUTH_TOKEN google-oauth-secret:GOOGLE_OAUTH_CLIENT_SECRET email-webhook-token:EMAIL_WEBHOOK_TOKEN imessage-webhook-secret:IMESSAGE_WEBHOOK_SECRET sendgrid-api-key:SENDGRID_API_KEY imessage-api-key:IMESSAGE_API_KEY; do
+for s in places-key:GOOGLE_PLACES_API_KEY duffel-token:DUFFEL_TOKEN stripe-secret:STRIPE_SECRET_KEY twilio-token:TWILIO_AUTH_TOKEN google-oauth-secret:GOOGLE_OAUTH_CLIENT_SECRET email-webhook-token:EMAIL_WEBHOOK_TOKEN imessage-webhook-secret:IMESSAGE_WEBHOOK_SECRET sendgrid-api-key:SENDGRID_API_KEY imessage-api-key:IMESSAGE_API_KEY; do
   SEC_NAME="${s%%:*}"
   ENV_NAME="${s##*:}"
   if gcloud secrets describe "$SEC_NAME" --project "$PROJECT" >/dev/null 2>&1; then
@@ -302,7 +307,7 @@ deploy_core() {
     --region "$REGION"
     --project "$PROJECT"
     --min-instances 1
-    --max-instances 10
+    --max-instances "$CORE_MAX_INSTANCES"
     --concurrency 20
     --timeout 300
     --no-cpu-throttling
@@ -364,7 +369,11 @@ if [ -z "$PUBLIC_BASE_URL" ]; then
 fi
 
 # 5. Configure Cloud Scheduler Periodic Tick (Holds and Standing Watches)
-SCHEDULER_AUDIENCE="${PUBLIC_BASE_URL%/}"
+if [ "$CORE_ALLOW_UNAUTHENTICATED" = "false" ]; then
+  SCHEDULER_AUDIENCE="${CORE_URL%/}"
+else
+  SCHEDULER_AUDIENCE="${PUBLIC_BASE_URL%/}"
+fi
 echo "--> Configuring Cloud Scheduler tick job..."
 if [ "$CORE_ALLOW_UNAUTHENTICATED" = "true" ]; then
   if gcloud scheduler jobs describe "$CORE_SVC-tick" --location "$REGION" --project "$PROJECT" >/dev/null 2>&1; then
