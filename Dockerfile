@@ -7,7 +7,7 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=app:app app ./app
-COPY worker/security.py ./worker/security.py
+COPY --chown=app:app worker/security.py ./worker/security.py
 
 USER app
 ENV PYTHONDONTWRITEBYTECODE=1 \

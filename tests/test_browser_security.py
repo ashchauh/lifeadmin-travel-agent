@@ -252,267 +252,44 @@ def test_url_guard_allows_public_https_and_matches_worker_security_parity(monkey
 
 
 @pytest.mark.parametrize("impl", ["worker", "computer"])
-def test_ctx_route_blocks_subresource_ssrf_and_redirect_chains(monkeypatch, impl):
-    """Both modules still expose the legacy manual redirect handler for compatibility."""
-    fake_dns = _mock_dns_factory(
-        {
-            "example.com": ["93.184.216.34"],
-            "cdn.example.com": ["93.184.216.35"],
-        }
-    )
-    monkeypatch.setattr(url_guard.socket, "getaddrinfo", fake_dns)
-    monkeypatch.setattr(security.socket, "getaddrinfo", fake_dns)
+@pytest.mark.parametrize(
+    ("url", "should_allow"),
+    [
+        ("https://example.com/start", True),
+        ("http://cdn.example.org:8080/asset.js", True),
+        ("https://93.184.216.34/pay", True),
+        ("https://unresolvable.example.invalid/page", True),
+        ("file:///etc/passwd", False),
+        ("data:text/html,<script>alert(1)</script>", False),
+        ("javascript:alert(1)", False),
+        ("ws://example.com/socket", False),
+        ("http://127.0.0.1/internal", False),
+        ("http://[::1]/internal", False),
+        ("http://169.254.169.254/latest/meta-data/", False),
+        ("http://10.0.0.1/secret", False),
+        ("http://metadata.google.internal/", False),
+        ("http://localhost:8080/", False),
+    ],
+)
+def test_proxy_route_guard_blocks_non_public_urls_without_dns(monkeypatch, impl, url, should_allow):
+    def _fail_dns(*_args, **_kwargs):
+        raise AssertionError("make_proxy_route_guard must not resolve DNS synchronously")
 
-    async def exercise():
-        main_frame = object()
-        page = NS(main_frame=main_frame)
-        nav_records: list[tuple[str, str]] = []
+    monkeypatch.setattr(url_guard.socket, "getaddrinfo", _fail_dns)
+    monkeypatch.setattr(security.socket, "getaddrinfo", _fail_dns)
 
-        def _record_nav(request_url, final_url):
-            nav_records.append((request_url, final_url))
-
-        def _build_handler(ctx_obj):
-            api = security if impl == "worker" else url_guard
-            return api.make_ssrf_route_handler(ctx_obj, page, on_main_nav=_record_nav)
-
-        # (a) Private subresource aborted before route.fetch is ever called.
-        ctx_a = NS(request=NS(fetch=AsyncMock()))
-        handler_a = _build_handler(ctx_a)
-        route_a = _make_route("http://169.254.169.254/latest/meta-data/", is_nav=False, frame=main_frame)
-        await handler_a(route_a)
-        route_a.abort.assert_awaited_once_with("blockedbyclient")
-        route_a.fetch.assert_not_awaited()
-        ctx_a.request.fetch.assert_not_awaited()
-        route_a.fulfill.assert_not_awaited()
-
-        # (b) 1-hop 302 from public site to metadata IP aborts without ctx.request.fetch.
-        ctx_b = NS(request=NS(fetch=AsyncMock()))
-        handler_b = _build_handler(ctx_b)
-        route_b = _make_route(
-            "https://example.com/start",
-            frame=main_frame,
-            fetch_side_effect=[NS(status=302, headers={"Location": "http://169.254.169.254/"})],
-        )
-        await handler_b(route_b)
-        route_b.fetch.assert_awaited_once_with(max_redirects=0)
-        route_b.abort.assert_awaited_once_with("blockedbyclient")
-        ctx_b.request.fetch.assert_not_awaited()
-        route_b.fulfill.assert_not_awaited()
-
-        # (c) 2-hop chain http -> https -> private IP strips host/cookie/authorization & pseudo-headers across origins.
-        hop1_calls: list[tuple[tuple, dict]] = []
-
-        async def _hop1_fetch(*args, **kwargs):
-            hop1_calls.append((args, kwargs))
-            return NS(status=302, headers={"location": "http://10.0.0.1/secret"})
-
-        ctx_c = NS(request=NS(fetch=AsyncMock(side_effect=_hop1_fetch)))
-        handler_c = _build_handler(ctx_c)
-        route_c = _make_route(
-            "http://example.com/a",
-            headers={
-                ":authority": "example.com",
-                ":method": "GET",
-                "Host": "example.com",
-                "Cookie": "sid=abc",
-                "Authorization": "Bearer secret",
-                "Proxy-Authorization": "Basic xyz",
-                "Accept": "text/html",
-            },
-            frame=main_frame,
-            fetch_side_effect=[NS(status=302, headers={"Location": "https://cdn.example.com/b"})],
-        )
-        await handler_c(route_c)
-        route_c.fetch.assert_awaited_once_with(max_redirects=0)
-        assert len(hop1_calls) == 1
-        hop1_url = hop1_calls[0][0][0]
-        hop1_kw = hop1_calls[0][1]
-        assert hop1_url == "https://cdn.example.com/b"
-        assert hop1_kw["max_redirects"] == 0
-        assert "authorization" not in hop1_kw["headers"]
-        assert "proxy-authorization" not in hop1_kw["headers"]
-        assert "cookie" not in hop1_kw["headers"]
-        assert "host" not in hop1_kw["headers"]
-        assert ":authority" not in hop1_kw["headers"]
-        assert hop1_kw["headers"].get("accept") == "text/html"
-        route_c.abort.assert_awaited_once_with("blockedbyclient")
-        route_c.fulfill.assert_not_awaited()
-
-        # (d) POST receiving 302 to /checkout switches to GET without data, fulfills only final 200, updates tracking.
-        post_hop_calls: list[tuple[tuple, dict]] = []
-        final_resp = NS(status=200, headers={"content-type": "text/html"})
-
-        async def _post_hop_fetch(*args, **kwargs):
-            post_hop_calls.append((args, kwargs))
-            return final_resp
-
-        ctx_d = NS(request=NS(fetch=AsyncMock(side_effect=_post_hop_fetch)))
-        handler_d = _build_handler(ctx_d)
-        route_d = _make_route(
-            "http://example.com/start",
-            method="POST",
-            headers={
-                "Host": "example.com",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Content-Length": "7",
-                "Cookie": "sid=same-origin",
-                "Authorization": "Bearer keep-same-origin",
-            },
-            post_data_buffer=b"item=42",
-            is_nav=True,
-            frame=main_frame,
-            fetch_side_effect=[NS(status=302, headers={"Location": "http://example.com:80/checkout"})],
-        )
-        await handler_d(route_d)
-        assert len(post_hop_calls) == 1
-        assert post_hop_calls[0][0][0] == "http://example.com:80/checkout"
-        assert post_hop_calls[0][1]["method"] == "GET"
-        assert "data" not in post_hop_calls[0][1]
-        assert "content-length" not in post_hop_calls[0][1]["headers"]
-        assert "content-type" not in post_hop_calls[0][1]["headers"]
-        # Same origin after default-port normalization (http :80 == http default) retains Authorization and Cookie.
-        assert post_hop_calls[0][1]["headers"].get("authorization") == "Bearer keep-same-origin"
-        assert post_hop_calls[0][1]["headers"].get("cookie") == "sid=same-origin"
-        route_d.fulfill.assert_awaited_once_with(response=final_resp)
-        route_d.abort.assert_not_awaited()
-
-        assert nav_records == [("http://example.com/start", "http://example.com:80/checkout")]
-
-        # (e) 302 with missing Location aborts.
-        ctx_e = NS(request=NS(fetch=AsyncMock()))
-        handler_e = _build_handler(ctx_e)
-        route_e = _make_route(
-            "https://example.com/missing-loc",
-            frame=main_frame,
-            fetch_side_effect=[NS(status=302, headers={})],
-        )
-        await handler_e(route_e)
-        route_e.abort.assert_awaited_once_with("blockedbyclient")
-        route_e.fulfill.assert_not_awaited()
-
-        # (f) 10 consecutive 302 responses abort without calling route.fulfill.
-        ctx_f = NS(
-            request=NS(
-                fetch=AsyncMock(
-                    side_effect=[NS(status=302, headers={"Location": f"https://example.com/hop/{i}"}) for i in range(1, 10)]
-                )
-            )
-        )
-        handler_f = _build_handler(ctx_f)
-        route_f = _make_route(
-            "https://example.com/hop/0",
-            frame=main_frame,
-            fetch_side_effect=[NS(status=302, headers={"Location": "https://example.com/hop/1"})],
-        )
-        await handler_f(route_f)
-        assert ctx_f.request.fetch.await_count == 9
-        route_f.abort.assert_awaited_once_with("blockedbyclient")
-        route_f.fulfill.assert_not_awaited()
-
-        # (g) 303 on PUT switches to GET without body; 303 on HEAD preserves HEAD; 307/308 preserve POST + body.
-        put_calls: list[dict] = []
-
-        async def _put_fetch(_u, **kw):
-            put_calls.append(kw)
-            return NS(status=200, headers={})
-
-        ctx_g1 = NS(request=NS(fetch=AsyncMock(side_effect=_put_fetch)))
-        route_g1 = _make_route(
-            "https://example.com/item",
-            method="PUT",
-            headers={"Content-Type": "application/json", "Content-Length": "2", "Referer": "https://example.com/form"},
-            post_data_buffer=b"{}",
-            frame=main_frame,
-            fetch_side_effect=[NS(status=303, headers={"Location": "http://example.com/done"})],
-        )
-        await _build_handler(ctx_g1)(route_g1)
-        assert put_calls[0]["method"] == "GET"
-        assert "data" not in put_calls[0]
-        assert "content-type" not in put_calls[0]["headers"]
-        assert "content-length" not in put_calls[0]["headers"]
-        # https -> http downgrade strips Referer
-        assert "referer" not in put_calls[0]["headers"]
-
-        head_calls: list[dict] = []
-
-        async def _head_fetch(_u, **kw):
-            head_calls.append(kw)
-            return NS(status=200, headers={})
-
-        ctx_g2 = NS(request=NS(fetch=AsyncMock(side_effect=_head_fetch)))
-        route_g2 = _make_route(
-            "https://example.com/item",
-            method="HEAD",
-            frame=main_frame,
-            fetch_side_effect=[NS(status=303, headers={"Location": "https://example.com/other"})],
-        )
-        await _build_handler(ctx_g2)(route_g2)
-        assert head_calls[0]["method"] == "HEAD"
-
-        for status_code in (307, 308):
-            preserve_calls: list[dict] = []
-
-            async def _preserve_fetch(_u, _calls=preserve_calls, **kw):
-                _calls.append(kw)
-                return NS(status=200, headers={})
-
-            ctx_p = NS(request=NS(fetch=AsyncMock(side_effect=_preserve_fetch)))
-            route_p = _make_route(
-                "https://example.com/submit",
-                method="POST",
-                headers={"Content-Type": "text/plain"},
-                post_data_buffer=b"payload",
-                frame=main_frame,
-                fetch_side_effect=[NS(status=status_code, headers={"Location": "https://example.com/submit2"})],
-            )
-            await _build_handler(ctx_p)(route_p)
-            assert preserve_calls[0]["method"] == "POST"
-            assert preserve_calls[0]["data"] == b"payload"
-
-        # (h) Fetch exceptions on hop 0 or hop 1 abort cleanly without fulfilling.
-        ctx_h0 = NS(request=NS(fetch=AsyncMock()))
-        route_h0 = _make_route("https://example.com/err0", frame=main_frame, fetch_side_effect=RuntimeError("net err"))
-        await _build_handler(ctx_h0)(route_h0)
-        route_h0.abort.assert_awaited_once_with("blockedbyclient")
-        route_h0.fulfill.assert_not_awaited()
-
-        ctx_h1 = NS(request=NS(fetch=AsyncMock(side_effect=RuntimeError("hop1 err"))))
-        route_h1 = _make_route(
-            "https://example.com/err1",
-            frame=main_frame,
-            fetch_side_effect=[NS(status=302, headers={"Location": "https://example.com/next"})],
-        )
-        await _build_handler(ctx_h1)(route_h1)
-        route_h1.abort.assert_awaited_once_with("blockedbyclient")
-        route_h1.fulfill.assert_not_awaited()
-
-        # (i) Detached/unavailable req.frame does not block route.fulfill(response=resp).
-        class _DetachedReq:
-            def __init__(self):
-                self.url = "https://example.com/popup"
-                self.method = "GET"
-                self.headers: dict[str, str] = {}
-                self.post_data_buffer = None
-
-            def is_navigation_request(self):
-                return True
-
-            @property
-            def frame(self):
-                raise RuntimeError("Frame not yet available")
-
-        ok_popup_resp = NS(status=200, headers={})
-        route_i = NS(
-            request=_DetachedReq(),
-            abort=AsyncMock(),
-            fulfill=AsyncMock(),
-            fetch=AsyncMock(return_value=ok_popup_resp),
-        )
-        await _build_handler(NS(request=NS(fetch=AsyncMock())))(route_i)
-        route_i.fulfill.assert_awaited_once_with(response=ok_popup_resp)
-        route_i.abort.assert_not_awaited()
-
-    asyncio.run(exercise())
+    api = security if impl == "worker" else url_guard
+    guard = api.make_proxy_route_guard()
+    route = _make_route(url, is_nav=False)
+    asyncio.run(guard(route))
+    if should_allow:
+        route.continue_.assert_awaited_once_with()
+        route.abort.assert_not_awaited()
+    else:
+        route.abort.assert_awaited_once_with("blockedbyclient")
+        route.continue_.assert_not_awaited()
+    route.fetch.assert_not_awaited()
+    route.fulfill.assert_not_awaited()
 
 
 def test_worker_run_returns_tracked_final_url_and_blocks_ssrf_url(monkeypatch, tmp_path):
@@ -602,6 +379,7 @@ def test_worker_page_blocks_service_workers(monkeypatch, tmp_path):
     assert launch_mock.await_args.kwargs["proxy"]["server"] == proxy_url
     launch_mock.assert_awaited_once()
     assert launch_mock.await_args.kwargs.get("service_workers") == "block"
+    assert launch_mock.await_args.kwargs.get("args") == list(url_guard.CHROMIUM_SECURITY_ARGS)
     assert launch_mock.await_args.args[0] == str((tmp_path / "u_sw").resolve())
 
 
@@ -827,6 +605,7 @@ def test_computer_navigate_blocks_ssrf_and_installs_ctx_route(monkeypatch):
         await comp2.initialize()
         launch_mock.assert_awaited_once()
         assert launch_mock.await_args.kwargs.get("service_workers") == "block"
+        assert launch_mock.await_args.kwargs.get("args") == list(url_guard.CHROMIUM_SECURITY_ARGS)
         route_mock.assert_awaited_once()
         assert route_mock.await_args.args[0] == "**/*"
         assert callable(route_mock.await_args.args[1])

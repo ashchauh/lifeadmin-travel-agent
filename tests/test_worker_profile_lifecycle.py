@@ -1,14 +1,19 @@
 import asyncio
 import gc
+import socket
 import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
+from app import admin
+from app.harness import state
 from worker import browser_worker as worker
+from worker import security
 
 _PROXY = "http://127.0.0.1:9876"
 _URL = "https://93.184.216.34/"
@@ -61,6 +66,7 @@ def test_run_holds_profile_through_close_without_blocking_other_users(browser, t
                     str(tmp_path / "alice"), str(tmp_path / "bob")
                 ]
                 assert launch.await_args.kwargs["proxy"] == {"server": _PROXY, "bypass": "<-loopback>"}
+                assert launch.await_args.kwargs["args"] == list(security.CHROMIUM_SECURITY_ARGS)
                 release.set()
                 assert (await initial).json()["outcome"] == "done"
                 assert (await read("alice")).json()["outcome"] == "done"
@@ -284,9 +290,21 @@ def failed_shutdown(browser, monkeypatch):
 
 @pytest.mark.parametrize("fail_new_page", [True, False], ids=["startup", "after-action"])
 def test_unconfirmed_shutdown_keeps_lease_and_quarantines_profile(browser, monkeypatch, failed_shutdown, fail_new_page):
-    claim = Mock(return_value=True)
+    quarantined = False
+
+    def fake_claim(_user_id, _owner_token):
+        if quarantined:
+            raise worker._ProfileQuarantined
+        return True
+
+    def fake_quarantine(_user_id, _owner_token):
+        nonlocal quarantined
+        quarantined = True
+        return True
+
+    claim = Mock(side_effect=fake_claim)
     release = Mock(return_value=True)
-    quarantine = Mock(return_value=True)
+    quarantine = Mock(side_effect=fake_quarantine)
     monkeypatch.setattr(worker, "_try_acquire_firestore_lease", claim)
     monkeypatch.setattr(worker, "_release_firestore_lease", release)
     monkeypatch.setattr(worker, "_quarantine_firestore_lease", quarantine)
@@ -299,8 +317,8 @@ def test_unconfirmed_shutdown_keeps_lease_and_quarantines_profile(browser, monke
     with pytest.raises(worker.HTTPException) as exc:
         asyncio.run(worker.run(req, "test-worker"))
     assert exc.value.status_code == 503
-    claim.assert_called_once()
-    quarantine.assert_called_once_with(*claim.call_args.args)
+    assert claim.call_count == 2
+    quarantine.assert_called_once_with(*claim.call_args_list[0].args)
     release.assert_not_called()
     browser.chromium.launch_persistent_context.assert_awaited_once()
     ctx.close.assert_awaited_once()
@@ -331,7 +349,13 @@ def test_shared_quarantine_survives_original_expiry_and_late_release(
     assert asyncio.run(worker.run(req, "test-worker"))["outcome"] == "error"
     original, quarantine = lease_transaction.set.call_args_list
     assert original.args[0] is quarantine.args[0]
-    assert quarantine.args[1] == {"quarantined": True}
+    qdoc = quarantine.args[1]
+    assert qdoc["quarantined"] is True
+    assert isinstance(qdoc["quarantined_at"], str) and datetime.fromisoformat(qdoc["quarantined_at"]).tzinfo is not None
+    assert qdoc["quarantined_by"] == original.args[1]["lease_owner"]
+    assert "revision" in qdoc
+    assert "expires_at" not in qdoc
+    assert worker._lease_doc_id("casey") not in worker._QUARANTINED_PROFILES
 
     # A different instance has no local quarantine and observes a later clock.
     monkeypatch.setattr(worker, "_QUARANTINED_PROFILES", set())
@@ -405,3 +429,293 @@ def test_browser_deadline_includes_page_creation_and_still_stops_driver(browser,
     asyncio.run(exercise())
     ctx.close.assert_awaited_once()
     browser.stop.assert_awaited_once()
+
+
+def test_confirmed_firestore_quarantine_allows_immediate_recovery_on_same_worker(
+    browser, monkeypatch
+):
+    monkeypatch.setenv("PROFILE_LOCK_MODE", "firestore")
+    monkeypatch.setenv("PROFILE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr(worker, "_QUARANTINED_PROFILES", set())
+
+    leases: dict[str, dict] = {}
+
+    class _Snap:
+        def __init__(self, doc_id: str):
+            self.id = doc_id
+            self.exists = doc_id in leases
+            self._data = dict(leases[doc_id]) if self.exists else None
+
+        def to_dict(self):
+            return dict(self._data) if self._data is not None else None
+
+    class _Ref:
+        def __init__(self, doc_id: str):
+            self.id = doc_id
+
+        def get(self, transaction=None):
+            del transaction
+            return _Snap(self.id)
+
+        def delete(self):
+            leases.pop(self.id, None)
+
+    class _Tx:
+        def set(self, ref, data):
+            leases[ref.id] = dict(data)
+
+        def delete(self, ref):
+            leases.pop(ref.id, None)
+
+    class _Db:
+        def collection(self, name):
+            assert name == "browser_profile_leases"
+            return NS(document=lambda doc_id: _Ref(doc_id))
+
+        def transaction(self):
+            return _Tx()
+
+    fake_db = _Db()
+    monkeypatch.setattr(worker, "_firestore_db", lambda: fake_db)
+    monkeypatch.setattr(worker.firestore, "transactional", lambda fn: fn)
+    monkeypatch.setattr(state, "db", lambda: fake_db)
+
+    bad_ctx = _context()
+    bad_ctx.close.side_effect = RuntimeError("close failed")
+    browser.stop.side_effect = [RuntimeError("stop failed"), None]
+    browser.chromium.launch_persistent_context.side_effect = [bad_ctx, _context()]
+
+    req = {"user_id": "rec_user", "action": "read", "url": _URL}
+    assert asyncio.run(worker.run(req, "test-worker"))["outcome"] == "error"
+    assert worker._lease_doc_id("rec_user") not in worker._QUARANTINED_PROFILES
+
+    with pytest.raises(worker.HTTPException) as blocked:
+        asyncio.run(worker.run(req, "test-worker"))
+    assert blocked.value.status_code == 503
+
+    admin.main(["unquarantine-profile", "rec_user", "--confirm-writers-stopped"])
+    assert asyncio.run(worker.run(req, "test-worker"))["outcome"] == "done"
+
+
+def test_client_disconnect_cancel_shields_teardown_and_does_not_quarantine(browser, monkeypatch):
+    monkeypatch.setenv("PROFILE_LOCK_MODE", "firestore")
+    monkeypatch.setenv("PROFILE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr(worker, "_QUARANTINED_PROFILES", set())
+    claim = Mock(return_value=True)
+    release = Mock(return_value=True)
+    quarantine = Mock(return_value=True)
+    monkeypatch.setattr(worker, "_try_acquire_firestore_lease", claim)
+    monkeypatch.setattr(worker, "_release_firestore_lease", release)
+    monkeypatch.setattr(worker, "_quarantine_firestore_lease", quarantine)
+
+    async def exercise():
+        closing = asyncio.Event()
+        allow_close = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def slow_close():
+            closing.set()
+            await allow_close.wait()
+
+        async def slow_stop():
+            stopped.set()
+
+        ctx = _context()
+        ctx.close.side_effect = slow_close
+        browser.stop.side_effect = slow_stop
+        browser.chromium.launch_persistent_context.return_value = ctx
+
+        task = asyncio.create_task(worker.run({"user_id": "disc", "action": "read", "url": _URL}, "test-worker"))
+        await closing.wait()
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        allow_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set()
+        ctx.close.assert_awaited_once()
+        browser.stop.assert_awaited_once()
+
+    asyncio.run(exercise())
+    assert worker._lease_doc_id("disc") not in worker._QUARANTINED_PROFILES
+    release.assert_called_once_with(*claim.call_args.args)
+    quarantine.assert_not_called()
+
+
+def test_launch_failure_with_successful_driver_stop_does_not_quarantine(browser, monkeypatch):
+    monkeypatch.setenv("PROFILE_LOCK_MODE", "firestore")
+    monkeypatch.setenv("PROFILE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr(worker, "_QUARANTINED_PROFILES", set())
+    claim = Mock(return_value=True)
+    release = Mock(return_value=True)
+    quarantine = Mock(return_value=True)
+    monkeypatch.setattr(worker, "_try_acquire_firestore_lease", claim)
+    monkeypatch.setattr(worker, "_release_firestore_lease", release)
+    monkeypatch.setattr(worker, "_quarantine_firestore_lease", quarantine)
+
+    browser.chromium.launch_persistent_context.side_effect = RuntimeError("transient launch failure")
+    assert asyncio.run(worker.run({"user_id": "lfail", "action": "read", "url": _URL}, "test-worker"))["outcome"] == "error"
+    assert worker._lease_doc_id("lfail") not in worker._QUARANTINED_PROFILES
+    browser.stop.assert_awaited_once()
+    release.assert_called_once_with(*claim.call_args.args)
+    quarantine.assert_not_called()
+
+
+def test_staged_profile_lifecycle_strips_locks_syncs_clean_and_skips_on_quarantine(
+    browser, monkeypatch, tmp_path
+):
+    profiles_root = tmp_path / "persistent"
+    stage_root = tmp_path / "stage"
+    monkeypatch.setattr(worker, "PROFILES", str(profiles_root))
+    monkeypatch.setenv("PROFILE_STAGE_DIR", str(stage_root))
+    monkeypatch.setattr(worker, "_QUARANTINED_PROFILES", set())
+
+    user_dir = profiles_root / "stager"
+    default_dir = user_dir / "Default"
+    default_dir.mkdir(parents=True)
+    (default_dir / "Cookies").write_text("old-cookie", encoding="utf-8")
+    (default_dir / "KeepMe").write_text("stay", encoding="utf-8")
+    (user_dir / "SingletonLock").write_text("stale", encoding="utf-8")
+    (user_dir / "LOCK").write_text("stale", encoding="utf-8")
+    (default_dir / "SingletonCookie").write_text("stale", encoding="utf-8")
+    (default_dir / "EvilLink").symlink_to("/etc/passwd")
+    (default_dir / "Cache").mkdir()
+    (default_dir / "Cache" / "cached.bin").write_bytes(b"cache")
+    sock_path = user_dir / "SingletonSocket"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.bind(str(sock_path))
+    finally:
+        sock.close()
+
+    launched_dirs: list[Path] = []
+
+    async def fake_launch(profile_dir, **_kwargs):
+        work = Path(profile_dir)
+        launched_dirs.append(work)
+        assert work.is_relative_to(stage_root)
+        assert (work / "Default" / "Cookies").read_text(encoding="utf-8") == "old-cookie"
+        assert not (work / "SingletonLock").exists()
+        assert not (work / "LOCK").exists()
+        assert not (work / "SingletonSocket").exists()
+        assert not (work / "Default" / "SingletonCookie").exists()
+        assert not (work / "Default" / "EvilLink").is_symlink()
+        assert not (work / "Default" / "Cache").exists()
+
+        # Simulate Chromium updating cookies, deleting Cookies, and writing transient lock/cache/symlink.
+        (work / "Default" / "Cookies").unlink()
+        (work / "Default" / "NewCookie").write_text("fresh-cookie", encoding="utf-8")
+        (work / "SingletonLock").write_text("runtime-lock", encoding="utf-8")
+        (work / "Default" / "Cache").mkdir(exist_ok=True)
+        (work / "Default" / "Cache" / "c.bin").write_bytes(b"123")
+        (work / "Default" / "OutLink").symlink_to("/etc/hosts")
+        return _context()
+
+    browser.chromium.launch_persistent_context.side_effect = fake_launch
+    result = asyncio.run(worker.run({"user_id": "stager", "action": "read", "url": _URL}, "test-worker"))
+    assert result["outcome"] == "done"
+    assert len(launched_dirs) == 1
+    assert list(stage_root.iterdir()) == []
+    assert not (default_dir / "Cookies").exists()
+    assert (default_dir / "NewCookie").read_text(encoding="utf-8") == "fresh-cookie"
+    assert (default_dir / "KeepMe").read_text(encoding="utf-8") == "stay"
+    assert not (user_dir / "SingletonLock").exists() or (user_dir / "SingletonLock").read_text(encoding="utf-8") == "stale"
+    assert not (default_dir / "OutLink").exists()
+    assert (default_dir / "Cache" / "cached.bin").read_bytes() == b"cache"
+    assert not (default_dir / "Cache" / "c.bin").exists()
+
+    # On failed close (quarantine), staged edits must NOT be synced back to persistent storage.
+    bad_ctx = _context()
+    bad_ctx.close.side_effect = RuntimeError("close failed")
+    browser.stop.side_effect = RuntimeError("stop failed")
+
+    async def fake_fail_launch(profile_dir, **_kwargs):
+        work = Path(profile_dir)
+        (work / "Default" / "CorruptWrite").write_text("must-not-sync", encoding="utf-8")
+        return bad_ctx
+
+    browser.chromium.launch_persistent_context.side_effect = fake_fail_launch
+    assert asyncio.run(worker.run({"user_id": "stager", "action": "read", "url": _URL}, "test-worker"))["outcome"] == "error"
+    assert list(stage_root.iterdir()) == []
+    assert not (default_dir / "CorruptWrite").exists()
+
+
+def test_direct_mode_strips_stale_singleton_locks_after_lock_acquire(browser, monkeypatch, tmp_path):
+    monkeypatch.delenv("PROFILE_STAGE_DIR", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    user_dir = tmp_path / "direct_u"
+    (user_dir / "Default").mkdir(parents=True)
+    (user_dir / "Default" / "Cookies").write_text("keep", encoding="utf-8")
+    for lock_path in (
+        user_dir / "SingletonLock",
+        user_dir / "SingletonCookie",
+        user_dir / "LOCK",
+        user_dir / "Default" / "SingletonLock",
+        user_dir / "Default" / "LOCK",
+    ):
+        lock_path.write_text("stale", encoding="utf-8")
+    (user_dir / "SingletonSocket").symlink_to("/nonexistent-target")
+
+    async def verify_stripped(profile_dir, **_kwargs):
+        p = Path(profile_dir)
+        assert not (p / "SingletonLock").exists()
+        assert not (p / "SingletonSocket").is_symlink()
+        assert not (p / "SingletonCookie").exists()
+        assert not (p / "LOCK").exists()
+        assert not (p / "Default" / "SingletonLock").exists()
+        assert not (p / "Default" / "LOCK").exists()
+        assert (p / "Default" / "Cookies").read_text(encoding="utf-8") == "keep"
+        return _context()
+
+    browser.chromium.launch_persistent_context.side_effect = verify_stripped
+    res = asyncio.run(worker.run({"user_id": "direct_u", "action": "read", "url": _URL}, "test-worker"))
+    assert res["outcome"] == "done"
+
+
+def test_extract_page_text_caps_at_500k_chars():
+    eval_page = NS(
+        locator=lambda _sel: NS(count=AsyncMock(return_value=1)),
+        evaluate=AsyncMock(return_value="a" * 600_000),
+    )
+    fallback_page = NS(
+        inner_text=AsyncMock(return_value="b" * 600_000),
+    )
+
+    assert len(asyncio.run(worker._extract_page_text(eval_page))) == 500_000
+    assert len(asyncio.run(worker._extract_page_text(fallback_page))) == 500_000
+
+
+def test_simultaneous_cancel_and_close_failure_still_quarantines(browser, monkeypatch):
+    monkeypatch.setenv("PROFILE_LOCK_MODE", "firestore")
+    monkeypatch.setenv("PROFILE_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr(worker, "_QUARANTINED_PROFILES", set())
+    claim = Mock(return_value=True)
+    release = Mock(return_value=True)
+    quarantine = Mock(return_value=True)
+    monkeypatch.setattr(worker, "_try_acquire_firestore_lease", claim)
+    monkeypatch.setattr(worker, "_release_firestore_lease", release)
+    monkeypatch.setattr(worker, "_quarantine_firestore_lease", quarantine)
+
+    async def exercise():
+        closing = asyncio.Event()
+
+        async def fail_close_after_yield():
+            closing.set()
+            await asyncio.sleep(0)
+            raise RuntimeError("close failed on cancel tick")
+
+        ctx = _context()
+        ctx.close.side_effect = fail_close_after_yield
+        browser.stop.side_effect = RuntimeError("stop failed")
+        browser.chromium.launch_persistent_context.return_value = ctx
+
+        task = asyncio.create_task(worker.run({"user_id": "race_q", "action": "read", "url": _URL}, "test-worker"))
+        await closing.wait()
+        task.cancel()
+        result = await task
+        assert result["outcome"] == "error"
+
+    asyncio.run(exercise())
+    quarantine.assert_called_once_with(*claim.call_args.args)
+    release.assert_not_called()

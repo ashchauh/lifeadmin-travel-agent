@@ -393,9 +393,14 @@ def test_worker_firestore_quarantine_replaces_lease_and_survives_late_release(fi
     assert browser_worker._try_acquire_firestore_lease("u_dist", "worker-a", lease_seconds=120) is True
 
     assert browser_worker._quarantine_firestore_lease("u_dist", "worker-a") is True
-    assert firestore_leases == {key: {"quarantined": True}}
+    qdoc = firestore_leases[key]
+    assert qdoc["quarantined"] is True
+    assert isinstance(qdoc["quarantined_at"], str) and datetime.fromisoformat(qdoc["quarantined_at"]).tzinfo is not None
+    assert qdoc["quarantined_by"] == "worker-a"
+    assert "revision" in qdoc
+    assert "expires_at" not in qdoc and "lease_owner" not in qdoc and "lease_until" not in qdoc
     assert browser_worker._release_firestore_lease("u_dist", "worker-a") is False
-    assert firestore_leases == {key: {"quarantined": True}}
+    assert firestore_leases[key] == qdoc
 
 
 def test_worker_returns_busy_for_active_lease(firestore_leases, worker_client, fake_browser):
@@ -511,6 +516,7 @@ def test_worker_deployment_config():
     repo_root = Path(__file__).resolve().parent.parent
     deploy_sh = (repo_root / "deploy_production.sh").read_text(encoding="utf-8")
     worker_reqs = (repo_root / "worker" / "requirements.txt").read_text(encoding="utf-8")
+    worker_df = (repo_root / "worker" / "Dockerfile").read_text(encoding="utf-8")
     assert "mount-options=uid=10001;gid=10001" in deploy_sh
     assert "PROFILE_LOCK_MODE=firestore" in deploy_sh
     assert (
@@ -518,5 +524,8 @@ def test_worker_deployment_config():
         "--collection-group=browser_profile_leases --enable-ttl"
     ) in " ".join(deploy_sh.replace("\\\n", " ").split())
     assert "google-cloud-firestore==2.34.3" in worker_reqs
-    assert "COPY worker/security.py ./worker/security.py" in (repo_root / "Dockerfile").read_text()
+    assert "COPY --chown=app:app worker/security.py ./worker/security.py" in (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    assert "PROFILE_STAGE_DIR=/tmp/profile-work" in worker_df
+    assert "chown 10001:10001 /mnt/profiles /tmp/profile-work" in worker_df
     assert security.DnsPinnedProxy is url_guard.DnsPinnedProxy
+    assert "--disable-quic" in security.CHROMIUM_SECURITY_ARGS

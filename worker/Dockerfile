@@ -18,8 +18,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && \
     playwright install --with-deps chromium && \
     chmod -R a+rX /ms-playwright && \
-    mkdir -p /mnt/profiles && \
-    chown 10001:10001 /mnt/profiles
+    mkdir -p /mnt/profiles /tmp/profile-work && \
+    chown 10001:10001 /mnt/profiles /tmp/profile-work
 
 COPY --chown=app:app browser_worker.py security.py ./
 
@@ -27,6 +27,7 @@ USER app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=9090 \
-    PROFILE_DIR=/mnt/profiles
+    PROFILE_DIR=/mnt/profiles \
+    PROFILE_STAGE_DIR=/tmp/profile-work
 
 CMD ["sh", "-c", "uvicorn browser_worker:app --host 0.0.0.0 --port ${PORT}"]

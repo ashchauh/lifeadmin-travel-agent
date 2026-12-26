@@ -5,6 +5,7 @@
 """
 import argparse
 import email.utils
+import hashlib
 import math
 import re
 import sys
@@ -143,6 +144,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_kill = sub.add_parser("kill", help="Enable or disable global kill switch")
     p_kill.add_argument("state", choices=("on", "off"))
 
+    p_unquarantine = sub.add_parser(
+        "unquarantine-profile",
+        help="Clear a quarantined browser profile lease after verifying all writers have stopped",
+    )
+    p_unquarantine.add_argument("user_id")
+    p_unquarantine.add_argument(
+        "--confirm-writers-stopped",
+        action="store_true",
+        help="Confirm all browser worker writers for this profile have stopped before clearing quarantine",
+    )
+
     sub.add_parser("stats", help="Print aggregate usage, receipt, and model cost statistics")
     return parser
 
@@ -203,6 +215,17 @@ def main(argv: list[str] | None = None) -> None:
         state.update_user(uid, admin_paused=False)
     elif args.cmd == "kill":
         state.db().collection("config").document("global").set({"kill_switch": args.state == "on"}, merge=True)
+    elif args.cmd == "unquarantine-profile":
+        uid = _validate_user_id(args.user_id)
+        if not args.confirm_writers_stopped:
+            _fail("--confirm-writers-stopped is required after verifying all browser writers have stopped.")
+        doc_id = hashlib.sha256(uid.encode("utf-8")).hexdigest()
+        ref = state.db().collection("browser_profile_leases").document(doc_id)
+        snap = ref.get()
+        doc = (snap.to_dict() or {}) if snap.exists else {}
+        if not snap.exists or "quarantined" not in doc:
+            _fail(f"profile for {uid!r} is not quarantined.")
+        ref.delete()
     elif args.cmd == "stats":
         d = state.db()
         users = [u.to_dict() or {} for u in d.collection("users").stream()]

@@ -117,9 +117,37 @@ deploy_firestore_indexes
 
 # Firestore TTL cleans up abandoned leases asynchronously. Acquisition checks
 # expires_at in the transaction without waiting for Firestore to delete the lease.
-gcloud firestore fields ttls update expires_at \
-  --collection-group=browser_profile_leases \
-  --enable-ttl --async --project "$PROJECT"
+enable_firestore_ttl() {
+  echo "--> Ensuring Firestore TTL on browser_profile_leases.expires_at..."
+  local ttl_list="" ttl_name="" ttl_state="" err=""
+  if ttl_list="$(gcloud firestore fields ttls list \
+    --collection-group=browser_profile_leases \
+    --project "$PROJECT" \
+    --format='value(name,ttlConfig.state)' 2>/dev/null)"; then
+    while IFS=$'\t' read -r ttl_name ttl_state; do
+      case "$ttl_name" in
+        */fields/expires_at|expires_at)
+          if [ "$ttl_state" = "ACTIVE" ] || [ "$ttl_state" = "CREATING" ]; then
+            echo "    Firestore TTL on browser_profile_leases.expires_at already $ttl_state"
+            return 0
+          fi
+          ;;
+      esac
+    done <<< "$ttl_list"
+  fi
+  if ! err=$(gcloud firestore fields ttls update expires_at \
+    --collection-group=browser_profile_leases \
+    --enable-ttl --async --project "$PROJECT" 2>&1); then
+    if printf '%s' "$err" | grep -qiE 'FAILED_PRECONDITION|ALREADY_EXISTS|already enabled|being updated'; then
+      echo "    Firestore TTL on browser_profile_leases.expires_at already enabled or updating"
+      return 0
+    fi
+    echo "$err" >&2
+    return 1
+  fi
+}
+
+enable_firestore_ttl
 
 # 2. Provision GCS Bucket for Persistent Browser Profiles (if not exists)
 echo "--> Verifying GCS persistent profile bucket..."
@@ -244,7 +272,7 @@ deploy_worker() {
     --concurrency "$WORKER_CONCURRENCY"
     --max-instances 5
     --timeout 300
-    --set-env-vars "^|^PROFILE_DIR=/mnt/profiles|GOOGLE_CLOUD_PROJECT=${PROJECT}|PROFILE_LOCK_MODE=firestore"
+    --update-env-vars "^|^PROFILE_DIR=/mnt/profiles|PROFILE_STAGE_DIR=/tmp/profile-work|GOOGLE_CLOUD_PROJECT=${PROJECT}|PROFILE_LOCK_MODE=firestore"
     --set-secrets "$WORKER_SECRETS"
   )
   if [ -n "$VPC_NETWORK" ] && [ -n "$VPC_SUBNET" ]; then

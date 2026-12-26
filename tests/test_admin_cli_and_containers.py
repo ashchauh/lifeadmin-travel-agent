@@ -41,6 +41,9 @@ class _FakeDocRef:
             raise KeyError(self.id)
         self._store[self.id].update(copy.deepcopy(fields))
 
+    def delete(self):
+        self._store.pop(self.id, None)
+
 
 class _FakeQuery:
     def __init__(self, store: dict[str, dict], filters=None, lim: int | None = None):
@@ -105,7 +108,7 @@ def test_admin_cli_help_subprocess():
         check=False,
     )
     assert proc.returncode == 0
-    for cmd in ("enroll", "link-oidc", "cap", "pause", "resume", "kill", "stats"):
+    for cmd in ("enroll", "link-oidc", "cap", "pause", "resume", "kill", "unquarantine-profile", "stats"):
         assert cmd in proc.stdout
 
 
@@ -227,6 +230,52 @@ def test_admin_enroll_validation_normalization_and_duplicate_checks(monkeypatch,
         capsys.readouterr()
 
 
+def test_admin_unquarantine_profile(monkeypatch, capsys):
+    from worker import browser_worker
+
+    fake_db = _FakeDb()
+    uid = "u_qtest"
+    doc_id = browser_worker._lease_doc_id(uid)
+    leases = fake_db.collections["browser_profile_leases"] = {
+        doc_id: {"quarantined": True, "quarantined_by": "worker-1"},
+    }
+    monkeypatch.setattr(state, "db", lambda: fake_db)
+
+    # 1. Fails without --confirm-writers-stopped and preserves quarantine doc.
+    with pytest.raises(SystemExit) as exc:
+        admin.main(["unquarantine-profile", uid])
+    assert exc.value.code == 1
+    assert "confirm-writers-stopped" in capsys.readouterr().err
+    assert doc_id in leases
+
+    # 2. Fails when profile doc is missing or is an active non-quarantined lease.
+    with pytest.raises(SystemExit) as exc:
+        admin.main(["unquarantine-profile", "u_missing", "--confirm-writers-stopped"])
+    assert exc.value.code == 1
+    assert "not quarantined" in capsys.readouterr().err
+
+    other_id = browser_worker._lease_doc_id("u_active")
+    leases[other_id] = {"lease_owner": "worker-2", "lease_until": "2099-01-01T00:00:00+00:00"}
+    with pytest.raises(SystemExit) as exc:
+        admin.main(["unquarantine-profile", "u_active", "--confirm-writers-stopped"])
+    assert exc.value.code == 1
+    assert "not quarantined" in capsys.readouterr().err
+    assert other_id in leases
+
+    # 3. Fails on invalid user_id.
+    for bad_uid in ("", " ", "../escape", "bad/id"):
+        with pytest.raises(SystemExit) as exc:
+            admin.main(["unquarantine-profile", bad_uid, "--confirm-writers-stopped"])
+        assert exc.value.code == 1
+        capsys.readouterr()
+
+    # 4. Succeeds and deletes only the quarantined doc when --confirm-writers-stopped is passed.
+    admin.main(["unquarantine-profile", uid, "--confirm-writers-stopped"])
+    assert "ok" in capsys.readouterr().out
+    assert doc_id not in leases
+    assert other_id in leases
+
+
 def test_requirements_exact_pins_and_non_root_dockerfiles():
     repo_root = Path(__file__).resolve().parent.parent
     core_reqs = [
@@ -253,7 +302,10 @@ def test_requirements_exact_pins_and_non_root_dockerfiles():
     core_df = (repo_root / "Dockerfile").read_text(encoding="utf-8")
     worker_df = (repo_root / "worker" / "Dockerfile").read_text(encoding="utf-8")
     assert "useradd --uid 10001" in core_df and "\nUSER app\n" in core_df and "COPY --chown=app:app app ./app" in core_df
+    assert "COPY --chown=app:app worker/security.py ./worker/security.py" in core_df
     assert "useradd --uid 10001" in worker_df and "\nUSER app\n" in worker_df and "COPY --chown=app:app browser_worker.py security.py ./" in worker_df
     assert "COPY requirements.txt ." in worker_df and "pip install --no-cache-dir -r requirements.txt" in worker_df
     assert worker_df.index("ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright") < worker_df.index("playwright install --with-deps chromium")
-    assert "chmod -R a+rX /ms-playwright" in worker_df and "chown 10001:10001 /mnt/profiles" in worker_df
+    assert "chmod -R a+rX /ms-playwright" in worker_df
+    assert "chown 10001:10001 /mnt/profiles /tmp/profile-work" in worker_df
+    assert "PROFILE_STAGE_DIR=/tmp/profile-work" in worker_df

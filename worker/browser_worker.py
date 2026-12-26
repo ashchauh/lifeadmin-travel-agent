@@ -9,11 +9,15 @@ import hashlib
 import logging
 import os
 import re
+import shutil
+import stat
+import tempfile
 import threading
 import uuid
 import weakref
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException
@@ -34,10 +38,14 @@ BLOCK = re.compile(
 )
 _DEFAULT_LEASE_SECONDS = 360
 _LOCK_WAIT_ENV = "PROFILE_LOCK_WAIT_SECONDS"
-# Include validation, lock acquisition and launch. Reserve three cleanup steps
-# (context, driver, lease) before the client's 180s and Cloud Run's 300s limits.
-_WORK_SECONDS = 150
-_CLEANUP_SECONDS = 5
+# Include validation, lock acquisition, stage-in and launch. Reserve cleanup steps
+# (context, driver, stage-out, lease: 125+15+15+15+10=180s) for client and Cloud Run limits.
+_WORK_SECONDS = 125
+_CLEANUP_SECONDS = 15
+_LEASE_CLEANUP_SECONDS = 10
+_MAX_PAGE_TEXT_CHARS = 500_000
+_SINGLETON_FILES = frozenset({"SingletonLock", "SingletonSocket", "SingletonCookie", "LOCK"})
+_SKIP_SYNC_DIRS = frozenset({"Cache", "Code Cache", "GPUCache", "GrShaderCache", "ShaderCache", "Crashpad"})
 _QUESTION_STOPWORDS = frozenset({
     "what", "when", "where", "which", "who", "how", "why",
     "the", "and", "for", "with", "this", "that", "from", "are", "was", "have",
@@ -160,29 +168,41 @@ def _quarantine_firestore_lease(user_id: str, owner_token: str) -> bool:
             return False
         # Replace, never merge: neither TTL nor an old owner's late release may
         # clear this marker. Manual reset requires confirming the writer stopped.
-        tx.set(ref, {"quarantined": True})
+        tx.set(
+            ref,
+            {
+                "quarantined": True,
+                "quarantined_at": datetime.now(UTC).isoformat(),
+                "quarantined_by": owner_token,
+                "revision": os.environ.get("K_REVISION", ""),
+            },
+        )
         return True
 
     return bool(_quarantine_in_tx(_firestore_db().transaction()))
 
 
 async def _persist_quarantine(user_id: str, owner_token: str) -> None:
+    profile_id = _lease_doc_id(user_id)
     confirmed = False
     try:
-        async with asyncio.timeout(_CLEANUP_SECONDS):
+        async with asyncio.timeout(_LEASE_CLEANUP_SECONDS):
             confirmed = await asyncio.to_thread(_quarantine_firestore_lease, user_id, owner_token)
         if not confirmed:
             raise RuntimeError("Profile lease ownership unconfirmed.")
+        # Firestore is now the single source of truth; allow immediate operator unquarantine
+        # without restarting this worker container.
+        _QUARANTINED_PROFILES.discard(profile_id)
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Shared profile quarantine unconfirmed; operator action required.") from exc
     finally:
         if not confirmed:
-            log.critical("Shared quarantine unconfirmed for profile %s; verify writer shutdown", _lease_doc_id(user_id))
+            log.critical("Shared quarantine unconfirmed for profile %s; verify writer shutdown", profile_id)
 
 
 async def _release_lease(user_id: str, owner_token: str) -> None:
     try:
-        async with asyncio.timeout(_CLEANUP_SECONDS):
+        async with asyncio.timeout(_LEASE_CLEANUP_SECONDS):
             await asyncio.to_thread(_release_firestore_lease, user_id, owner_token)
     except Exception:
         log.warning("Failed to release browser profile lease", exc_info=True)
@@ -317,17 +337,174 @@ def healthz():
     return {"ok": True}
 
 
+def _profile_stage_dir() -> str | None:
+    return os.environ.get("PROFILE_STAGE_DIR", "").strip() or (
+        "/tmp/profile-work" if os.environ.get("K_SERVICE", "").strip() else None
+    )
+
+
+def _strip_singleton_locks(profile_dir: Path) -> None:
+    for base in (profile_dir, profile_dir / "Default"):
+        if base.is_symlink() or not base.is_dir():
+            continue
+        for name in _SINGLETON_FILES:
+            target = base / name
+            try:
+                st = target.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                target.unlink(missing_ok=True)
+
+
+def _prepare_direct_profile(profile_dir: Path) -> None:
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    _strip_singleton_locks(profile_dir)
+
+
+def _stage_in_profile(src_dir: Path, work_dir: Path) -> None:
+    if src_dir.is_symlink():
+        raise ValueError("Profile directory must not be a symlink.")
+    src_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    def _copy_tree(cur_src: Path, cur_dst: Path) -> None:
+        with os.scandir(cur_src) as it:
+            for entry in it:
+                if entry.is_symlink() or entry.name in _SINGLETON_FILES:
+                    continue
+                dst_path = cur_dst / entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in _SKIP_SYNC_DIRS:
+                        continue
+                    dst_path.mkdir(exist_ok=True)
+                    _copy_tree(Path(entry.path), dst_path)
+                elif entry.is_file(follow_symlinks=False):
+                    shutil.copy2(entry.path, dst_path)
+
+    _copy_tree(src_dir, work_dir)
+
+
+def _sync_out_profile(work_dir: Path, dst_dir: Path) -> None:
+    if dst_dir.is_symlink():
+        raise ValueError("Profile destination must not be a symlink.")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    kept_rel_files: set[Path] = set()
+    kept_rel_dirs: set[Path] = set()
+
+    def _copy_back(cur_src: Path, cur_dst: Path, rel_dir: Path) -> None:
+        with os.scandir(cur_src) as it:
+            for entry in it:
+                if entry.is_symlink() or entry.name in _SINGLETON_FILES:
+                    continue
+                rel_path = rel_dir / entry.name
+                dst_path = cur_dst / entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in _SKIP_SYNC_DIRS:
+                        continue
+                    if dst_path.is_symlink() or (dst_path.exists() and not dst_path.is_dir()):
+                        dst_path.unlink()
+                    dst_path.mkdir(exist_ok=True)
+                    kept_rel_dirs.add(rel_path)
+                    _copy_back(Path(entry.path), dst_path, rel_path)
+                elif entry.is_file(follow_symlinks=False):
+                    if dst_path.is_dir() and not dst_path.is_symlink():
+                        shutil.rmtree(dst_path)
+                    elif dst_path.is_symlink():
+                        dst_path.unlink()
+                    fd, tmp_name = tempfile.mkstemp(dir=cur_dst, prefix=f".{entry.name}.", suffix=".tmp")
+                    tmp_path = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "wb") as tmp_f, open(entry.path, "rb") as src_f:
+                            shutil.copyfileobj(src_f, tmp_f)
+                        try:
+                            shutil.copystat(entry.path, tmp_path)
+                        except OSError:
+                            pass
+                        os.replace(tmp_path, dst_path)
+                    except BaseException:
+                        tmp_path.unlink(missing_ok=True)
+                        raise
+                    kept_rel_files.add(rel_path)
+
+    def _prune_deleted(cur_dst: Path, rel_dir: Path) -> None:
+        with os.scandir(cur_dst) as it:
+            for entry in it:
+                if entry.is_symlink() or entry.name in _SINGLETON_FILES:
+                    continue
+                rel_path = rel_dir / entry.name
+                dst_path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in _SKIP_SYNC_DIRS:
+                        continue
+                    _prune_deleted(dst_path, rel_path)
+                    if rel_path not in kept_rel_dirs:
+                        try:
+                            dst_path.rmdir()
+                        except OSError:
+                            pass
+                elif entry.is_file(follow_symlinks=False) and rel_path not in kept_rel_files:
+                    dst_path.unlink(missing_ok=True)
+
+    _copy_back(work_dir, dst_dir, Path())
+    _prune_deleted(dst_dir, Path())
+
+
+@asynccontextmanager
+async def _staged_profile(user_id: str, persistent_dir: Path, stage_dir: str):
+    profile_id = _lease_doc_id(user_id)
+    stage_root = Path(stage_dir)
+    stage_root.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix=f"{profile_id[:12]}-", dir=stage_root))
+    browser_closed_cleanly = False
+
+    def mark_clean() -> None:
+        nonlocal browser_closed_cleanly
+        browser_closed_cleanly = True
+
+    try:
+        await asyncio.to_thread(_stage_in_profile, persistent_dir, work_dir)
+        yield work_dir, mark_clean
+    finally:
+        try:
+            if browser_closed_cleanly and profile_id not in _QUARANTINED_PROFILES:
+                try:
+                    async with asyncio.timeout(_CLEANUP_SECONDS):
+                        await asyncio.to_thread(_sync_out_profile, work_dir, persistent_dir)
+                except Exception:
+                    log.warning("Failed to sync staged browser profile %s back to persistent storage", profile_id, exc_info=True)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def _run_shielded_cleanup(coro: Any, timeout_seconds: float) -> bool:
+    async def _bounded() -> None:
+        async with asyncio.timeout(timeout_seconds):
+            await coro
+
+    task = asyncio.create_task(_bounded())
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    return cancelled
+
+
 async def _close_browser(user_id: str, p: Any, ctx: Any) -> None:
     closed = False
+    cancelled = False
     try:
         if ctx is not None:
-            async with asyncio.timeout(_CLEANUP_SECONDS):
-                await ctx.close()
+            cancelled = await _run_shielded_cleanup(ctx.close(), _CLEANUP_SECONDS)
             closed = True
     finally:
         try:
-            async with asyncio.timeout(_CLEANUP_SECONDS):
-                await p.stop()
+            cancelled = await _run_shielded_cleanup(p.stop(), _CLEANUP_SECONDS) or cancelled
+            if ctx is None:
+                closed = True
         except BaseException:
             if not closed:
                 # Block local reuse immediately; _profile_lock still owns the
@@ -336,10 +513,17 @@ async def _close_browser(user_id: str, p: Any, ctx: Any) -> None:
                 _QUARANTINED_PROFILES.add(profile_id)
                 log.error("Browser shutdown unconfirmed; profile %s quarantined locally", profile_id)
             raise
+    if cancelled:
+        raise asyncio.CancelledError
 
 
-async def _page(user_id: str, *, proxy_url: str):
-    profile_dir = security.safe_profile_dir(PROFILES, user_id)
+async def _close_browser_and_mark(user_id: str, p: Any, ctx: Any, mark_clean: Any) -> None:
+    await _close_browser(user_id, p, ctx)
+    mark_clean()
+
+
+async def _page(user_id: str, *, proxy_url: str, profile_path: str | None = None):
+    profile_dir = profile_path if profile_path is not None else security.safe_profile_dir(PROFILES, user_id)
     if not proxy_url or not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", proxy_url):
         raise ValueError("The browser requires its loopback proxy.")
     p = await async_playwright().start()
@@ -349,6 +533,7 @@ async def _page(user_id: str, *, proxy_url: str):
             profile_dir,
             headless=True,
             service_workers="block",
+            args=list(security.CHROMIUM_SECURITY_ARGS),
             # Remove Chromium's implicit direct path for loopback destinations.
             proxy={"server": proxy_url, "bypass": "<-loopback>"},
         )
@@ -366,13 +551,25 @@ def _blocked(text: str) -> bool:
 async def _extract_page_text(page: Any) -> str:
     """Read rendered text or the root text of a loaded, bodyless XML/SVG document."""
     locator_fn = getattr(page, "locator", None)
-    if callable(locator_fn) and await locator_fn("body").count() == 0:
-        text = await page.evaluate("() => document.documentElement?.innerText || document.documentElement?.textContent")
-    else:
+    has_body = not (callable(locator_fn) and await locator_fn("body").count() == 0)
+    text: Any = None
+    evaluate_fn = getattr(page, "evaluate", None)
+    if callable(evaluate_fn):
+        expr = (
+            "() => (document.body?.innerText || document.documentElement?.innerText"
+            " || document.documentElement?.textContent || '').slice(0, 500000)"
+            if has_body
+            else "() => (document.documentElement?.innerText"
+            " || document.documentElement?.textContent || '').slice(0, 500000)"
+        )
+        text = await evaluate_fn(expr)
+    if not isinstance(text, str):
+        if not has_body:
+            raise ValueError("Unable to inspect page text.")
         text = await page.inner_text("body")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Unable to inspect page text.")
-    return text
+    return text[:_MAX_PAGE_TEXT_CHARS]
 
 
 def _focus_text_for_question(text: str, question: object, *, limit: int = 20000) -> str:
@@ -419,15 +616,25 @@ async def run(req: dict, x_worker_secret: str | None = Header(default=None, alia
         # Unwind the work timeout first, then close Chromium before unlocking.
         async with AsyncExitStack() as resources, asyncio.timeout(_WORK_SECONDS):
             try:
-                security.safe_profile_dir(PROFILES, user_id)
+                persistent_dir = security.safe_profile_dir(PROFILES, user_id)
                 validated_url = await asyncio.to_thread(security.validate_public_http_url, raw_url)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid browser profile or URL.") from exc
 
             await resources.enter_async_context(_profile_lock(user_id))
-            proxy = await _ensure_proxy()
-            p, ctx, page = await _page(user_id, proxy_url=proxy.url)
-            resources.push_async_callback(_close_browser, user_id, p, ctx)
+            stage_dir = _profile_stage_dir()
+            if stage_dir is not None:
+                work_dir, mark_clean = await resources.enter_async_context(
+                    _staged_profile(user_id, Path(persistent_dir), stage_dir)
+                )
+                proxy = await _ensure_proxy()
+                p, ctx, page = await _page(user_id, proxy_url=proxy.url, profile_path=str(work_dir))
+                resources.push_async_callback(_close_browser_and_mark, user_id, p, ctx, mark_clean)
+            else:
+                await asyncio.to_thread(_prepare_direct_profile, Path(persistent_dir))
+                proxy = await _ensure_proxy()
+                p, ctx, page = await _page(user_id, proxy_url=proxy.url)
+                resources.push_async_callback(_close_browser, user_id, p, ctx)
             await ctx.route_web_socket("**/*", security.make_websocket_guard())
             await ctx.route("**/*", security.make_proxy_route_guard())
             response = await page.goto(validated_url, wait_until="domcontentloaded", timeout=45000)
@@ -454,4 +661,5 @@ async def run(req: dict, x_worker_secret: str | None = Header(default=None, alia
     except TimeoutError:
         return {"outcome": "error", "error": "Browser task timed out."}
     except (PlaywrightError, RuntimeError, OSError, ValueError):
+        log.warning("Browser action failed", exc_info=True)
         return {"outcome": "error", "error": "Unable to complete the browser action."}
